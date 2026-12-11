@@ -43,6 +43,13 @@ zig build test             # unit tests
 zig-out/bin/zaudit advisory validate testdata/advisories/valid
 ```
 
+`zaudit advisory validate` takes advisory files and directories. It never
+follows symlinks: a symlink given directly as an argument is refused ("not a
+regular file"), and advisory trees must not contain symlinks (to files or to
+directories), since each one is reported as an error. FIFOs and other special
+files are refused the same way. The summary counts these separately from the
+advisories checked, and any of them makes the exit status 1.
+
 ## Disclosure
 
 This database is never the first public place a vulnerability in someone else's
