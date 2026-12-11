@@ -193,9 +193,12 @@ pub fn normalize(gpa: Allocator, url: []const u8) Allocator.Error!?[]u8 {
 }
 
 /// A DNS name of at least two labels, each non-empty, of letters, digits and
-/// '-', not starting or ending with '-'. A numeric last label (an IPv4
-/// literal such as 1.2.3.4) is rejected: no top-level domain is numeric.
+/// '-', not starting or ending with '-', and at most 253 bytes in all. A
+/// last label that is a number (all decimal digits, or "0x" followed only by
+/// hex digits, as WHATWG's "ends in a number") is rejected: such a host is an
+/// IPv4 literal (1.2.3.4, 0x7f.0x1, 1.0x1), and no top-level domain is numeric.
 fn isDnsName(host: []const u8) bool {
+    if (host.len > 253) return false;
     var labels: usize = 0;
     var last: []const u8 = "";
     var it = std.mem.splitScalar(u8, host, '.');
@@ -205,8 +208,16 @@ fn isDnsName(host: []const u8) bool {
         last = l;
     }
     if (labels < 2) return false;
-    for (last) |c| if (!std.ascii.isDigit(c)) return true;
-    return false;
+    return !endsInNumber(last);
+}
+
+fn endsInNumber(label: []const u8) bool {
+    if (label.len >= 2 and label[0] == '0' and (label[1] == 'x' or label[1] == 'X')) {
+        for (label[2..]) |c| if (!std.ascii.isHex(c)) return false;
+        return true;
+    }
+    for (label) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
 }
 
 fn eqlAny(s: []const u8, options: []const []const u8) bool {
@@ -293,6 +304,30 @@ test "normalize: more rejections" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "hosts that end in a number or are too long" {
+    const gpa = std.testing.allocator;
+    // 255-byte host: labels of 63, 63, 63 and 59 bytes, then "com".
+    var buf: [255 + "/acme/zhttp".len]u8 = undefined;
+    @memset(buf[0..255], 'a');
+    for ([_]usize{ 63, 127, 191, 251 }) |dot| buf[dot] = '.';
+    @memcpy(buf[252..255], "com");
+    @memcpy(buf[255..], "/acme/zhttp");
+    const long: []const u8 = &buf;
+    const bad = [_][]const u8{
+        "0x7f.0x1/acme/zhttp", "1.0x1/acme/zhttp", "a.0X1F/acme/zhttp", "a.0x/acme/zhttp",
+        "a.0777/acme/zhttp",   long,
+    };
+    for (bad) |b| if (try isFixedPoint(gpa, b)) {
+        std.debug.print("isFixedPoint({s}) = true, want false\n", .{b});
+        return error.TestUnexpectedResult;
+    };
+    const ok = [_][]const u8{ "a.0xg/acme/zhttp", "0x7f.com/acme/zhttp", "a.1a/acme/zhttp", long[2..] };
+    for (ok) |g| if (!try isFixedPoint(gpa, g)) {
+        std.debug.print("isFixedPoint({s}) = false, want true\n", .{g});
+        return error.TestUnexpectedResult;
+    };
 }
 
 test "fixed points" {

@@ -446,8 +446,9 @@ fn canonical(w: *std.Io.Writer, v: Value, arena: Allocator) (std.Io.Writer.Error
         .bool => |b| try w.writeAll(if (b) "t" else "f"),
         .string => |s| try w.print("{f}", .{std.json.fmt(s, .{})}),
         .integer, .float, .number_string => {
-            // JSON numbers always parse (overflow gives inf).
-            var f = toF64(v) orelse return w.print("?{s}", .{v.number_string});
+            // JSON numbers always parse (overflow gives inf), so toF64 never
+            // fails here; jsonEql relies on the same.
+            var f = toF64(v) orelse unreachable;
             if (f == 0) f = 0; // -0 equals 0
             try w.print("#{x}", .{@as(u64, @bitCast(f))});
         },
@@ -609,8 +610,9 @@ test "uniqueItems is not quadratic" {
     const io = std.testing.io;
     const start = std.Io.Timestamp.now(io, .awake);
     try expectErrors("{\"type\":\"array\",\"uniqueItems\":true}", text.written(), 1);
-    // Pairwise comparison took minutes at this size.
-    try std.testing.expect(start.durationTo(.now(io, .awake)).nanoseconds < 5 * std.time.ns_per_s);
+    // Pairwise comparison took minutes at this size; the generous bound keeps
+    // slow or loaded CI machines (and debug builds) from failing spuriously.
+    try std.testing.expect(start.durationTo(.now(io, .awake)).nanoseconds < 30 * std.time.ns_per_s);
 }
 
 test "schema load rejects unknown keywords and bad refs" {

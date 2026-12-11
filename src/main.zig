@@ -80,15 +80,17 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
             try err.print("zaudit: {f}: cannot read directory ({t})\n", .{ Escaped{ .s = p }, e });
             return 2;
         }) |entry| {
-            if (!std.mem.endsWith(u8, entry.basename, ".json")) continue;
-            const full = try std.fs.path.join(arena, &.{ p, entry.path });
             switch (entry.kind) {
-                .file => try found.append(arena, full),
+                .file => if (std.mem.endsWith(u8, entry.basename, ".json")) {
+                    try found.append(arena, try std.fs.path.join(arena, &.{ p, entry.path }));
+                },
                 .directory => {},
-                // A symlink could point outside the tree, or at a file that
-                // changes; skipping it silently would hide an advisory.
+                // Reported whatever the name: a symlink (to a file or a
+                // directory) could point outside the tree or at something
+                // that changes, and skipping it silently would hide advisories.
                 else => {
-                    try out.print("zaudit: {f}: error[file]: not a regular file ({t})\n", .{ Escaped{ .s = full }, entry.kind });
+                    const full = try std.fs.path.join(arena, &.{ p, entry.path });
+                    try out.print("zaudit: {f}: error[file]: not a regular file or directory ({t})\n", .{ Escaped{ .s = full }, entry.kind });
                     not_regular += 1;
                 },
             }
@@ -102,7 +104,13 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
 
     var invalid: usize = not_regular;
     for (files.items) |path| {
-        const bytes = cwd.readFileAlloc(io, path, arena, .limited(advisory.max_file_size + 1)) catch |e| switch (e) {
+        const bytes = readNoFollow(io, cwd, path, arena) catch |e| switch (e) {
+            error.SymLinkLoop, error.NotRegularFile => {
+                // Swapped for a link (or a fifo, device...) after the walk.
+                try out.print("zaudit: {f}: error[file]: not a regular file\n", .{Escaped{ .s = path }});
+                invalid += 1;
+                continue;
+            },
             error.StreamTooLong => {
                 try out.print("zaudit: {f}: error[json]: file is larger than {d} bytes\n", .{ Escaped{ .s = path }, advisory.max_file_size });
                 invalid += 1;
@@ -120,10 +128,27 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
     }
 
     const checked = files.items.len + not_regular;
+    if (checked == 0) {
+        try err.writeAll("zaudit: no advisories found (no .json files under the given paths)\n");
+        return 2;
+    }
     try out.print("zaudit: {d} advisor{s} checked, {d} invalid\n", .{
         checked, if (checked == 1) "y" else "ies", invalid,
     });
     return if (invalid == 0) 0 else 1;
+}
+
+/// Reads `path` without following a symlink in its last component, so a file
+/// replaced by a link between the walk and the read is refused.
+fn readNoFollow(io: Io, dir: Io.Dir, path: []const u8, arena: Allocator) ![]u8 {
+    var file = try dir.openFile(io, path, .{ .follow_symlinks = false });
+    defer file.close(io);
+    if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
+    var r = file.reader(io, &.{});
+    return r.interface.allocRemaining(arena, .limited(advisory.max_file_size + 1)) catch |e| switch (e) {
+        error.ReadFailed => return r.err.?,
+        else => |x| return x,
+    };
 }
 
 /// Prints a string with control characters and non-ASCII bytes as `\xNN`.
@@ -180,6 +205,42 @@ test "output cannot forge lines or workflow commands" {
             }
         }
     }
+}
+
+test "symlinked directories are reported and empty runs fail" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.createDirPath(io, "tree");
+    try tmp.dir.createDirPath(io, "empty");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/a.json", .data = "{" });
+    try tmp.dir.symLink(io, "../real", "tree/linkdir", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../real/a.json", "tree/notjson", .{});
+    const base = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const tree = try std.fs.path.joinZ(gpa, &.{ base, "tree" });
+    defer gpa.free(tree);
+    const empty = try std.fs.path.joinZ(gpa, &.{ base, "empty" });
+    defer gpa.free(empty);
+    const link = try std.fs.path.join(gpa, &.{ base, "tree", "notjson" });
+    defer gpa.free(link);
+
+    var out_a: Io.Writer.Allocating = .init(gpa);
+    defer out_a.deinit();
+    var err_a: Io.Writer.Allocating = .init(gpa);
+    defer err_a.deinit();
+    try std.testing.expectEqual(1, try validateCommand(gpa, io, &.{tree}, &out_a.writer, &err_a.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "linkdir: error[file]: not a regular file") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "notjson: error[file]: not a regular file") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "2 advisories checked, 2 invalid") != null);
+    try std.testing.expectEqual(2, try validateCommand(gpa, io, &.{empty}, &out_a.writer, &err_a.writer));
+    try std.testing.expect(std.mem.indexOf(u8, err_a.written(), "zaudit: no advisories found") != null);
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try std.testing.expectError(error.SymLinkLoop, readNoFollow(io, Io.Dir.cwd(), link, arena.allocator()));
 }
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
