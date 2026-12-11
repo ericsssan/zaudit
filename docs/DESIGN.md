@@ -978,6 +978,19 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   - Either way, a scheduled job reads the branch-protection (or ruleset)
     settings and fails, which alerts the owner, when enforcement is off, so
     a bypass window cannot stay open unnoticed.
+    - Its credential is not `GITHUB_TOKEN`, which cannot read
+      branch-protection or ruleset settings (that needs the
+      `Administration: read` permission). It uses the App's installation
+      token, with the App granted read-only administration permission and
+      nothing more for it.
+    - It runs once a day. GitHub disables scheduled workflows in a public
+      repository after 60 days without repository activity, and a disabled
+      job cannot fail. GitHub e-mails the owner before disabling it; the
+      owner re-enables it then, and confirms it is enabled before any
+      bypass.
+    - It detects a window left open, not a short one: a bypass opened and
+      closed between two runs is not seen. Short windows are covered by the
+      rules above and by GitHub's log of the bypass or settings change.
 - **The gate cannot be forged by name.** A required status check that only
   names a context could be satisfied by anything that can post statuses,
   such as a same-repository PR branch's workflow with `statuses: write` or a
@@ -1055,7 +1068,12 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
     even if GitHub has not dismissed them yet.
   - The re-check is split in two jobs. A first job (`find`) finds the PR
     numbers (above) and exposes them as a JSON list in the job output
-    `prs`. It fails closed if it finds more PRs than a matrix allows (256).
+    `prs`. Before applying any limit, it drops PRs that have no maintainer
+    approval whose `commit_id` equals the commit: anyone can open many PRs
+    whose head is a public commit, but only maintainers can approve them,
+    so an attacker cannot fill the list. It fails closed if more than a
+    matrix allows (256) remain, and then fails visibly, with the count and
+    commit in the job summary, so the owner sees it and re-runs by hand.
     The re-check job declares `needs: find`, is skipped with
     `if: needs.find.outputs.prs != '[]'` (zero PRs posts nothing instead of
     failing on an empty matrix), and runs once per PR with
@@ -1069,6 +1087,12 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
     `cancel-in-progress: false`, so they never
     post at the same time. Each also re-reads `head.sha` and the approvals
     just before posting, so an older pass cannot overwrite a newer fail.
+  - GitHub keeps at most one pending run per concurrency group: a newer
+    pending run replaces an older pending one. So not every event produces
+    its own post. A dropped pending run is harmless, because each run
+    re-reads the PR's head, approvals and files when it starts, and the
+    run that is kept sees state at least as new as the dropped one would
+    have.
   - It reads the PR's files through the API under the same rules as above,
     never artifacts or outputs from the triggering run, and posts the check
     run through the App.
@@ -1179,8 +1203,8 @@ Each one is tracked as a GitHub issue under the "Roadmap" issue.
   lists PRs for a commit that exists only in a fork, whether a user-owned
   repository's ruleset can name the owner as a pull-request-only bypass
   actor, the scheduled branch-protection check, the ossf/osv-schema proposal
-  to register `Zig` and `ZSA`, CODEOWNERS and branch protection, CI for this repository, a signed
-  `index.json` with `generated` and `serial`, rollback refusal and the
+  to register `Zig` and `ZSA`, CODEOWNERS and branch protection, CI for this
+  repository, a signed `index.json` with `generated` and `serial`, rollback refusal and the
   `--max-db-age` limit in the client, `db info`, `zaudit audit` with text and
   JSON output, strict hash parsing and decoding, URL normalization with the
   test vectors above, and fictional fixture advisories and tests. M1 does not
