@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -60,11 +61,19 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
     var not_regular: usize = 0;
     const cwd = Io.Dir.cwd();
     for (paths) |p| {
-        const st = cwd.statFile(io, p, .{}) catch |e| {
+        // Not following a link here: a symlink argument is refused like a
+        // symlink in a tree, and a fifo or device is refused before an open
+        // that could block on it.
+        const st = cwd.statFile(io, p, .{ .follow_symlinks = false }) catch |e| {
             try err.print("zaudit: {f}: cannot open ({t})\n", .{ Escaped{ .s = p }, e });
             return 2;
         };
-        if (st.kind != .directory) {
+        if (st.kind != .directory and st.kind != .file) {
+            try out.print("zaudit: {f}: error[file]: not a regular file or directory ({t})\n", .{ Escaped{ .s = p }, st.kind });
+            not_regular += 1;
+            continue;
+        }
+        if (st.kind == .file) {
             try files.append(arena, p);
             continue;
         }
@@ -102,7 +111,7 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
     var v = try advisory.Validator.init(gpa);
     defer v.deinit();
 
-    var invalid: usize = not_regular;
+    var invalid: usize = 0;
     for (files.items) |path| {
         const bytes = readNoFollow(io, cwd, path, arena) catch |e| switch (e) {
             error.SymLinkLoop, error.NotRegularFile => {
@@ -127,28 +136,53 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
         for (findings.items) |f| try out.print("zaudit: {f}: error[{s}]: {f}\n", .{ Escaped{ .s = path }, f.check.label(), Escaped{ .s = f.message } });
     }
 
-    const checked = files.items.len + not_regular;
-    if (checked == 0) {
+    const checked = files.items.len;
+    if (checked == 0 and not_regular == 0) {
         try err.writeAll("zaudit: no advisories found (no .json files under the given paths)\n");
         return 2;
     }
-    try out.print("zaudit: {d} advisor{s} checked, {d} invalid\n", .{
+    try out.print("zaudit: {d} advisor{s} checked, {d} invalid", .{
         checked, if (checked == 1) "y" else "ies", invalid,
     });
-    return if (invalid == 0) 0 else 1;
+    if (not_regular > 0) try out.print(", {d} not a regular file", .{not_regular});
+    try out.writeByte('\n');
+    return if (invalid == 0 and not_regular == 0) 0 else 1;
 }
 
 /// Reads `path` without following a symlink in its last component, so a file
-/// replaced by a link between the walk and the read is refused.
+/// replaced by a link between the walk and the read is refused. The open is
+/// non-blocking so a file replaced by a fifo cannot hang it; the flag is
+/// cleared once fstat shows a regular file.
 fn readNoFollow(io: Io, dir: Io.Dir, path: []const u8, arena: Allocator) ![]u8 {
-    var file = try dir.openFile(io, path, .{ .follow_symlinks = false });
+    var file = try openNoFollow(io, dir, path);
     defer file.close(io);
     if ((try file.stat(io)).kind != .file) return error.NotRegularFile;
+    if (file.flags.nonblocking) {
+        const posix = std.posix;
+        const fl = posix.system.fcntl(file.handle, posix.F.GETFL, @as(usize, 0));
+        if (posix.errno(fl) != .SUCCESS) return error.Unexpected;
+        const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
+        const cleared: usize = @as(u32, @intCast(fl)) & ~nonblock;
+        if (posix.errno(posix.system.fcntl(file.handle, posix.F.SETFL, cleared)) != .SUCCESS) return error.Unexpected;
+        file.flags.nonblocking = false;
+    }
     var r = file.reader(io, &.{});
     return r.interface.allocRemaining(arena, .limited(advisory.max_file_size + 1)) catch |e| switch (e) {
         error.ReadFailed => return r.err.?,
         else => |x| return x,
     };
+}
+
+fn openNoFollow(io: Io, dir: Io.Dir, path: []const u8) !Io.File {
+    if (builtin.os.tag == .windows) return dir.openFile(io, path, .{ .follow_symlinks = false });
+    const fd = try std.posix.openat(dir.handle, path, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+        .NOCTTY = true,
+    }, 0);
+    return .{ .handle = fd, .flags = .{ .nonblocking = true } };
 }
 
 /// Prints a string with control characters and non-ASCII bytes as `\xNN`.
@@ -194,7 +228,7 @@ test "output cannot forge lines or workflow commands" {
     try std.testing.expectEqual(1, try validateCommand(gpa, io, &.{dir}, &out_a.writer, &err_a.writer));
     try std.testing.expectEqual(2, try validateCommand(gpa, io, &.{missing}, &out_a.writer, &err_a.writer));
     try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "link.json: error[file]: not a regular file") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "3 advisories checked, 3 invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "2 advisories checked, 2 invalid, 1 not a regular file") != null);
     for ([_][]const u8{ out_a.written(), err_a.written() }) |text| {
         try std.testing.expect(text.len > 0);
         var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
@@ -234,13 +268,56 @@ test "symlinked directories are reported and empty runs fail" {
     try std.testing.expectEqual(1, try validateCommand(gpa, io, &.{tree}, &out_a.writer, &err_a.writer));
     try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "linkdir: error[file]: not a regular file") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "notjson: error[file]: not a regular file") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "2 advisories checked, 2 invalid") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "0 advisories checked, 0 invalid, 2 not a regular file") != null);
     try std.testing.expectEqual(2, try validateCommand(gpa, io, &.{empty}, &out_a.writer, &err_a.writer));
     try std.testing.expect(std.mem.indexOf(u8, err_a.written(), "zaudit: no advisories found") != null);
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     try std.testing.expectError(error.SymLinkLoop, readNoFollow(io, Io.Dir.cwd(), link, arena.allocator()));
+}
+
+test "fifos and symlink arguments are refused without blocking" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.json", .data = "{" });
+    try tmp.dir.symLink(io, "a.json", "link.json", .{});
+    const base = try std.fs.path.joinZ(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(base);
+    const fifo = try std.fs.path.joinZ(gpa, &.{ base, "p.json" });
+    defer gpa.free(fifo);
+    try mkfifo(fifo);
+    const link = try std.fs.path.joinZ(gpa, &.{ base, "link.json" });
+    defer gpa.free(link);
+
+    var out_a: Io.Writer.Allocating = .init(gpa);
+    defer out_a.deinit();
+    var err_a: Io.Writer.Allocating = .init(gpa);
+    defer err_a.deinit();
+    // Top-level fifo and symlink arguments.
+    try std.testing.expectEqual(1, try validateCommand(gpa, io, &.{ fifo, link }, &out_a.writer, &err_a.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "p.json: error[file]: not a regular file or directory (named_pipe)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "link.json: error[file]: not a regular file or directory (sym_link)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "0 advisories checked, 0 invalid, 2 not a regular file") != null);
+    // A fifo in a walked tree.
+    try std.testing.expectEqual(1, try validateCommand(gpa, io, &.{base}, &out_a.writer, &err_a.writer));
+    // A file swapped for a fifo after the walk: the open must not block.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    try std.testing.expectError(error.NotRegularFile, readNoFollow(io, Io.Dir.cwd(), fifo, arena.allocator()));
+}
+
+fn mkfifo(path: [*:0]const u8) !void {
+    const rc = if (builtin.os.tag == .linux and !builtin.link_libc)
+        std.os.linux.mknodat(std.posix.AT.FDCWD, path, std.os.linux.S.IFIFO | 0o600, 0)
+    else
+        struct {
+            extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+        }.mkfifo(path, 0o600);
+    if (std.posix.errno(rc) != .SUCCESS) return error.SkipZigTest;
 }
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
