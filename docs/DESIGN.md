@@ -120,8 +120,9 @@ zaudit relies on the following facts, read from the Zig 0.17.1 source
   then uses the dependency's name and that version, still with no fingerprint.
   `unversioned` lists dotted package paths below that dependency (for example
   `"web.zhttp"`). In the 0.18.0-dev.1708 source, Zig (`validateInstances` in
-  `Maker.zig`) only checks that each listed path exists in the resolved tree.
-  It does **not** exempt the package from selection or from the version
+  `Maker.zig`) only looks at listed paths that were fetched and selected: it
+  checks those against the resolved tree and silently skips any listed path
+  that was not fetched or not selected. It does **not** exempt the package from selection or from the version
   check. zaudit records the field and does not interpret it further.
 - `fingerprint` is a `u64`. The low 32 bits are a random **id** chosen when the
   package is created. The high 32 bits are the CRC32 of `name`. A fork is
@@ -244,10 +245,13 @@ So zaudit **never drops a pin from matching**:
   labeled **"replaced by version selection, may not be built"**, together with
   the hash that would replace it. It is never silently skipped. It counts as a
   real finding for the exit code, because it may well be built.
-- zaudit does not fetch a replaced pin on its own initiative. If the pin's
-  tree is missing, the pin is still matched from its hash, and its children
-  are reported as unchecked only if Zig could actually reach them. zaudit
-  cannot always tell, so it errs toward reporting.
+- Whether a replaced pin's tree is on disk depends on which pin won in the
+  run that fetched it, so zaudit does not rely on it. With `--fetch`, zaudit
+  also fetches every replaced pin that is missing (with the same `zig fetch`
+  safeguards as any other fetch), so the replaced pin's subtree is always
+  walked and matched. Without `--fetch`, the pin itself is still matched from
+  its hash, and a missing replaced-pin subtree **always** counts as unchecked
+  (exit 3), never as clean.
 
 ## Identity of a package in zaudit
 
@@ -526,7 +530,11 @@ silently hide vulnerabilities, so these rules ship in M1, not later:
   unsigned or badly signed index. Sigstore keyless signing can be added later
   alongside it. It does not replace the embedded key.
 - **Monotonic.** The signed index includes `generated` (an RFC 3339 UTC time)
-  and `serial` (an integer that grows by one on each publish). The client stores
+  and `serial` (an integer that grows by one on each publish). An index whose
+  `generated` is more than **5 minutes** in the future by the client's clock
+  (the allowed clock skew) is rejected (exit 2). Otherwise an index dated far
+  ahead, for example one signed with a leaked key, would stay "fresh" and
+  would raise the stored `generated` past every honest index. The client stores
   the last accepted `serial` and `generated` **per signing key id**. It
   **refuses** any index with a lower serial or an earlier time than the one it
   has for that key, and reports a rollback error. The same serial with
@@ -546,23 +554,39 @@ silently hide vulnerabilities, so these rules ship in M1, not later:
 - **Key compromise and recovery.** If the signing key leaks, an attacker
   could publish an index with a huge serial, and clients would then refuse
   every honest index signed with that key. Recovery:
-  1. A maintainer signs a revocation of the online key with the offline
-     standby key (step 3), and CI switches to signing with the standby key,
-     which is already embedded in released binaries. Serial state is stored per key id, so the standby key's
-     indexes start from their own state and are accepted.
-  2. The next zaudit release drops the compromised key, refuses any index
-     signed by it even with a higher serial, promotes the old standby key to
-     online, and embeds a new offline standby key.
-  3. **Old clients are covered by a revocation record.** The index format has
-     a `revoked_keys` list. Revocation is **one-way**: only the **standby**
-     key can revoke the online key. The standby key is kept offline (never in
-     CI, never in the release environment) and is used only for this. An
-     index signed by the online key can never revoke anything, so a leaked
-     online key cannot lock out the standby. Once a client sees a
-     standby-signed revocation, it stores it and refuses anything signed by
-     the revoked key, whatever its serial. So old clients recover without an
-     upgrade. If the standby key is also compromised, this does not help:
-     every client must upgrade, and the advisory says so.
+  The **standby key stays offline** at all times: never in CI, never in the
+  release environment. It signs exactly two kinds of record, and nothing
+  else: a **revocation** of an online key, and a **certification** of a new
+  online key's public key. It never signs an index.
+  1. A maintainer generates a new online key, and on an offline machine signs
+     with the standby key (a) a revocation of the compromised key id and
+     (b) a certification of the new online public key. The new key goes into
+     the protected release environment, and CI signs from then on with it.
+     Serial state is stored per key id, so the new key's indexes start from
+     their own state and are accepted.
+  2. **Every client run checks revocations.** A fresh CI runner has no stored
+     state, so a revocation it saw before cannot be relied on. On every run,
+     zaudit fetches a small **revocation list** (`revocations.json` and its
+     minisign signature, signed by the standby key) from a second location
+     that is hosted separately from the index (a different host and account),
+     and verifies it against the embedded standby public key. The list holds
+     the revoked key ids and the certified online keys. zaudit refuses any
+     index signed by a revoked key, whatever its serial, and accepts an index
+     signed by a key that is either embedded or certified in the list. **If
+     the list cannot be fetched or verified, zaudit fails closed (exit 2).**
+     The list carries its own `serial` and `generated`, with the same
+     rollback and future-time checks. With `--offline`, zaudit uses the last
+     verified list it has stored. Because the list is signed offline and
+     rarely, it has no short expiry: a network attacker who also holds the
+     leaked key could replay an older, pre-revocation list to a fresh runner.
+     HTTPS to the separate host is the only protection against that, which is
+     why the advisory also tells users to upgrade. So old clients recover without
+     an upgrade, and a leaked online key cannot lock out the standby: an
+     index signed by an online key can never revoke or certify anything.
+  3. The next zaudit release embeds the new online key, drops the compromised
+     one, and keeps the standby key. If the standby key is also compromised,
+     none of this helps: every client must upgrade to a release with a new
+     standby key, and the advisory says so.
   4. The incident is announced in a published advisory in this repository and
      in the release notes, together with the compromised key id.
 - **`--db <path>`** is for development and air-gapped use. If the path is a
@@ -659,7 +683,9 @@ dependencies that could not be resolved.
      dependencies are listed as a warning. `--strict-unresolved` makes them
      count as unchecked (exit 3) too. `--strict` does that, and also makes
      informational advisories exit 1. Findings on pins labeled "replaced by
-     version selection" count like any other finding. `--allow-unresolved`
+     version selection" count like any other finding, and a replaced pin whose
+     tree is missing counts as unchecked like any other missing non-lazy
+     tree. `--allow-unresolved`
      turns exit 3 back into 0, for local use only.
 
 zaudit trusts the hash in the manifest. It does not re-hash package trees by
