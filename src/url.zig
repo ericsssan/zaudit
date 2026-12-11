@@ -35,7 +35,7 @@ fn isGitScheme(s: Scheme) bool {
     };
 }
 
-const archive_suffixes = [_][]const u8{ ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tar.zst", ".tar", ".zip" };
+const archive_suffixes = [_][]const u8{ ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tar.zst", ".tzst", ".tbz2", ".tar.lz", ".tar", ".zip" };
 
 fn isArchiveName(name: []const u8) bool {
     for (archive_suffixes) |s| if (std.ascii.endsWithIgnoreCase(name, s)) return true;
@@ -101,7 +101,7 @@ pub fn normalize(gpa: Allocator, url: []const u8) Allocator.Error!?[]u8 {
     if (std.mem.endsWith(u8, host, ".")) host = host[0 .. host.len - 1];
     if (std.mem.startsWith(u8, host, "www.")) host = host[4..];
     if (host.len == 0) return null;
-    for (host) |c| if (!(std.ascii.isAlphanumeric(c) or c == '.' or c == '-')) return null;
+    if (!isDnsName(host)) return null;
     const orig_host = host;
     if (std.mem.eql(u8, host, "codeload.github.com") or std.mem.eql(u8, host, "api.github.com")) host = "github.com";
 
@@ -192,13 +192,32 @@ pub fn normalize(gpa: Allocator, url: []const u8) Allocator.Error!?[]u8 {
     return try out.toOwnedSlice(gpa);
 }
 
+/// A DNS name of at least two labels, each non-empty, of letters, digits and
+/// '-', not starting or ending with '-'. A numeric last label (an IPv4
+/// literal such as 1.2.3.4) is rejected: no top-level domain is numeric.
+fn isDnsName(host: []const u8) bool {
+    var labels: usize = 0;
+    var last: []const u8 = "";
+    var it = std.mem.splitScalar(u8, host, '.');
+    while (it.next()) |l| : (labels += 1) {
+        if (l.len == 0 or l.len > 63 or l[0] == '-' or l[l.len - 1] == '-') return false;
+        for (l) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-')) return false;
+        last = l;
+    }
+    if (labels < 2) return false;
+    for (last) |c| if (!std.ascii.isDigit(c)) return true;
+    return false;
+}
+
 fn eqlAny(s: []const u8, options: []const []const u8) bool {
     for (options) |o| if (std.mem.eql(u8, s, o)) return true;
     return false;
 }
 
 /// Reports whether `name` is a fixed point: normalize("https://" + name) == name.
+/// Only printable ASCII other than space, '%', '?', '#' and '"' is allowed.
 pub fn isFixedPoint(gpa: Allocator, name: []const u8) Allocator.Error!bool {
+    for (name) |c| if (c <= ' ' or c >= 0x7f or c == '%' or c == '?' or c == '#' or c == '"') return false;
     const url = try std.mem.concat(gpa, u8, &.{ "https://", name });
     defer gpa.free(url);
     const n = (try normalize(gpa, url)) orelse return false;
@@ -256,6 +275,16 @@ test "normalize: more rejections" {
         "https://[::1]/acme/zhttp",
         "https:///acme/zhttp", // no host
         "https://github.com/acme/.git",
+        "https://1.2.3.4/acme/zhttp", // IPv4 literal
+        "https://localhost/a", // single label
+        "https://-/x",
+        "https://.a/acme/zhttp",
+        "https://a..b/x/y",
+        "https://-a.com/x/y",
+        "https://a-.com/x/y",
+        "https://example.com/dl/zhttp-1.tar.lz",
+        "https://example.com/dl/zhttp-1.tbz2",
+        "https://example.com/dl/zhttp-1.tzst",
     };
     for (bad) |b| {
         if (try normalize(gpa, b)) |g| {
@@ -280,4 +309,15 @@ test "fixed points" {
     try std.testing.expect(!try isFixedPoint(gpa, "https://github.com/acme/zhttp"));
     try std.testing.expect(!try isFixedPoint(gpa, "example.com/acme/zhttp-1.0.tar.gz"));
     try std.testing.expect(!try isFixedPoint(gpa, "github.com/acme/zh%74tp"));
+    try std.testing.expect(try isFixedPoint(gpa, "my-host.example.com/a-b/c_d~e"));
+    const bad = [_][]const u8{
+        "1.2.3.4/acme/zhttp",    "localhost/a",            "-/x",
+        ".a/acme/zhttp",         "a..b/x/y",               "example.com/acme/z http",
+        "example.com/acme/zé",
+        "example.com/acme/z\"q", "example.com/acme/z%20q", "example.com/acme/z\x7fq",
+    };
+    for (bad) |b| if (try isFixedPoint(gpa, b)) {
+        std.debug.print("isFixedPoint({s}) = true\n", .{b});
+        return error.TestUnexpectedResult;
+    };
 }

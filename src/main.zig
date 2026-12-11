@@ -39,7 +39,7 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
     if (args.len == 3) {
-        try err.writeAll("zaudit advisory validate: no PATH given\n");
+        try err.writeAll("zaudit: advisory validate: no PATH given\n");
         return 2;
     }
     return validateCommand(gpa, io, args[3..], out, err);
@@ -57,10 +57,11 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
     // Expand directories, then sort, so output and the "already used by"
     // file in duplicate-id messages do not depend on directory order.
     var files: std.ArrayList([]const u8) = .empty;
+    var not_regular: usize = 0;
     const cwd = Io.Dir.cwd();
     for (paths) |p| {
         const st = cwd.statFile(io, p, .{}) catch |e| {
-            try err.print("{s}: cannot open ({t})\n", .{ p, e });
+            try err.print("zaudit: {f}: cannot open ({t})\n", .{ Escaped{ .s = p }, e });
             return 2;
         };
         if (st.kind != .directory) {
@@ -68,7 +69,7 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
             continue;
         }
         var dir = cwd.openDir(io, p, .{ .iterate = true }) catch |e| {
-            try err.print("{s}: cannot open directory ({t})\n", .{ p, e });
+            try err.print("zaudit: {f}: cannot open directory ({t})\n", .{ Escaped{ .s = p }, e });
             return 2;
         };
         defer dir.close(io);
@@ -76,11 +77,21 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
         defer walker.deinit();
         var found: std.ArrayList([]const u8) = .empty;
         while (walker.next(io) catch |e| {
-            try err.print("{s}: cannot read directory ({t})\n", .{ p, e });
+            try err.print("zaudit: {f}: cannot read directory ({t})\n", .{ Escaped{ .s = p }, e });
             return 2;
         }) |entry| {
-            if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".json")) continue;
-            try found.append(arena, try std.fs.path.join(arena, &.{ p, entry.path }));
+            if (!std.mem.endsWith(u8, entry.basename, ".json")) continue;
+            const full = try std.fs.path.join(arena, &.{ p, entry.path });
+            switch (entry.kind) {
+                .file => try found.append(arena, full),
+                .directory => {},
+                // A symlink could point outside the tree, or at a file that
+                // changes; skipping it silently would hide an advisory.
+                else => {
+                    try out.print("zaudit: {f}: error[file]: not a regular file ({t})\n", .{ Escaped{ .s = full }, entry.kind });
+                    not_regular += 1;
+                },
+            }
         }
         std.mem.sort([]const u8, found.items, {}, lessThan);
         try files.appendSlice(arena, found.items);
@@ -89,27 +100,28 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
     var v = try advisory.Validator.init(gpa);
     defer v.deinit();
 
-    var invalid: usize = 0;
+    var invalid: usize = not_regular;
     for (files.items) |path| {
         const bytes = cwd.readFileAlloc(io, path, arena, .limited(advisory.max_file_size + 1)) catch |e| switch (e) {
             error.StreamTooLong => {
-                try out.print("{f}: error[json]: file is larger than {d} bytes\n", .{ Escaped{ .s = path }, advisory.max_file_size });
+                try out.print("zaudit: {f}: error[json]: file is larger than {d} bytes\n", .{ Escaped{ .s = path }, advisory.max_file_size });
                 invalid += 1;
                 continue;
             },
             else => {
-                try err.print("{s}: cannot read ({t})\n", .{ path, e });
+                try err.print("zaudit: {f}: cannot read ({t})\n", .{ Escaped{ .s = path }, e });
                 return 2;
             },
         };
         var findings: std.ArrayList(advisory.Finding) = .empty;
         try v.checkAdvisory(arena, path, bytes, &findings);
         if (findings.items.len > 0) invalid += 1;
-        for (findings.items) |f| try out.print("{f}: error[{s}]: {f}\n", .{ Escaped{ .s = path }, f.check.label(), Escaped{ .s = f.message } });
+        for (findings.items) |f| try out.print("zaudit: {f}: error[{s}]: {f}\n", .{ Escaped{ .s = path }, f.check.label(), Escaped{ .s = f.message } });
     }
 
-    try out.print("{d} advisor{s} checked, {d} invalid\n", .{
-        files.items.len, if (files.items.len == 1) "y" else "ies", invalid,
+    const checked = files.items.len + not_regular;
+    try out.print("zaudit: {d} advisor{s} checked, {d} invalid\n", .{
+        checked, if (checked == 1) "y" else "ies", invalid,
     });
     return if (invalid == 0) 0 else 1;
 }
@@ -135,6 +147,39 @@ test Escaped {
     var w: Io.Writer = .fixed(&buf);
     try w.print("{f}", .{Escaped{ .s = "a\n::error::x\x1b[2J\xc2\x9b\\" }});
     try std.testing.expectEqualStrings("a\\x0a::error::x\\x1b[2J\\xc2\\x9b\\x5c", w.buffered());
+}
+
+test "output cannot forge lines or workflow commands" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "::error title=pwn::forged.json", .data = "{" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a\n::error::b.json", .data = "{" });
+    try tmp.dir.symLink(io, "::error title=pwn::forged.json", "link.json", .{});
+    const dir = try std.fs.path.joinZ(gpa, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    defer gpa.free(dir);
+    const missing = try std.fs.path.joinZ(gpa, &.{ dir, "\n::error::missing" });
+    defer gpa.free(missing);
+
+    var out_a: Io.Writer.Allocating = .init(gpa);
+    defer out_a.deinit();
+    var err_a: Io.Writer.Allocating = .init(gpa);
+    defer err_a.deinit();
+    try std.testing.expectEqual(1, try validateCommand(gpa, io, &.{dir}, &out_a.writer, &err_a.writer));
+    try std.testing.expectEqual(2, try validateCommand(gpa, io, &.{missing}, &out_a.writer, &err_a.writer));
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "link.json: error[file]: not a regular file") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_a.written(), "3 advisories checked, 3 invalid") != null);
+    for ([_][]const u8{ out_a.written(), err_a.written() }) |text| {
+        try std.testing.expect(text.len > 0);
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\n"), '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "zaudit: ")) {
+                std.debug.print("unprefixed line: {s}\n", .{line});
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
 }
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {

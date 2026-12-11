@@ -27,7 +27,7 @@ const Class = struct {
 const Inst = union(enum) {
     byte: u8,
     class: u32, // index into classes
-    any, // any byte except '\n'
+    any, // any byte except '\n' and '\r'
     split: struct { a: u32, b: u32 },
     jmp: u32,
     bol,
@@ -66,7 +66,7 @@ pub const Regex = struct {
                 const ok = switch (self.prog[pc]) {
                     .byte => |b| b == c,
                     .class => |ci| self.classes[ci].set.isSet(c),
-                    .any => c != '\n',
+                    .any => c != '\n' and c != '\r',
                     else => false,
                 };
                 if (ok and self.addThread(&next, stack, pc + 1, input, pos + 1)) return true;
@@ -477,6 +477,7 @@ test "regex basics" {
     try expectMatch(":.+", "Debian:12", true);
     try expectMatch(":.+", "Debian:", false);
     try expectMatch("^a.c$", "a\nc", false);
+    try expectMatch("^a.c$", "a\rc", false);
     try expectMatch("^ab??c$", "ac", true);
 }
 

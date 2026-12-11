@@ -313,8 +313,11 @@ of `sources`. The validator requires each of those to be a fixed point:
 3. Port: drop it if it is the scheme default (443, 80, 22). Any other port
    gives repository unknown.
 4. Host: lowercase it, strip one trailing `.` (`github.com.` is
-   `github.com`), and strip one leading `www.`. Map `codeload.github.com`
-   and `api.github.com` to `github.com`.
+   `github.com`), and strip one leading `www.`. It must be a DNS name of at
+   least two labels, each non-empty, of letters, digits and `-`, not starting
+   or ending with `-`, with a non-numeric last label. IP literals
+   (`1.2.3.4`, `[::1]`) and single-label hosts (`localhost`) give repository
+   unknown. Map `codeload.github.com` and `api.github.com` to `github.com`.
 5. Path: split it on `/` and percent-decode each segment once. A segment that is
    empty in the middle, `.` or `..`, or that decodes to something containing
    `/`, `\`, NUL or a control character gives repository unknown. Strip a
@@ -358,6 +361,24 @@ Test vectors (the M1 unit tests start from this list):
 | `git+https://example.com/Acme/zhttp.git#v1` | `example.com/Acme/zhttp` |
 | `git@github.com:acme/zhttp.git` | repository unknown (not a URL) |
 | `file:///home/me/zhttp` | repository unknown |
+
+For a fixed point (`package.name`, `sources`), every character must also be
+printable ASCII other than space, `%`, `?`, `#` and `"`.
+
+The rule for other hosts is a heuristic. A plain `https` URL on an unknown host
+that does not end in a known archive suffix (`.tar.gz`, `.tgz`, `.tar.xz`,
+`.txz`, `.tar.bz2`, `.tbz2`, `.tar.zst`, `.tzst`, `.tar.lz`, `.tar`, `.zip`)
+is taken as the repository identity, path and all. So a download URL with
+another suffix, or none, gives a repository that names one release rather
+than the project. Two consequences:
+
+- The audit marks a `url` match whose repository came from this heuristic (a
+  non-`git` URL on a host without its own rule) as lower confidence than one
+  from a known host or a `git+…` URL.
+- Advisory reviewers must not accept a `package.name` or `sources` entry whose
+  path carries a version or file name (for example
+  `example.com/dl/zhttp-0.3.1`). The validator cannot tell those apart from a
+  repository path, so this is a review rule.
 
 A dependency with repository unknown can still match by `exact` hash or by
 `project`. It cannot match by `url`, and its report says the repository is

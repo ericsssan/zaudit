@@ -270,12 +270,21 @@ const Validator = struct {
                     ok = false;
                 };
                 if (obj.get("uniqueItems")) |u| if (u.bool) {
-                    outer: for (items, 0..) |a, i| for (items[i + 1 ..], i + 1..) |b, j| if (jsonEql(a, b)) {
-                        try v.report(path, "items {d} and {d} are equal", .{ i, j });
-                        if (probing) return false;
-                        ok = false;
-                        break :outer;
-                    };
+                    // Hash a canonical form of each item: comparing every
+                    // pair would be quadratic in untrusted input.
+                    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+                    for (items, 0..) |item, j| {
+                        var aw: std.Io.Writer.Allocating = .init(v.arena);
+                        canonical(&aw.writer, item, v.arena) catch return error.OutOfMemory;
+                        const gop = try seen.getOrPut(v.arena, aw.written());
+                        if (gop.found_existing) {
+                            try v.report(path, "items {d} and {d} are equal", .{ gop.value_ptr.*, j });
+                            if (probing) return false;
+                            ok = false;
+                            break;
+                        }
+                        gop.value_ptr.* = j;
+                    }
                 };
                 if (obj.get("items")) |sub| for (items, 0..) |item, i| {
                     const p = try std.fmt.allocPrint(v.arena, "{s}/{d}", .{ path, i });
@@ -384,7 +393,7 @@ fn hasType(inst: Value, t: JsonType) bool {
         .boolean => inst == .bool,
         .null => inst == .null,
         .number => inst == .integer or inst == .float or inst == .number_string,
-        .integer => inst == .integer or (inst == .float and @floor(inst.float) == inst.float),
+        .integer => inst == .integer or (inst == .float and std.math.isFinite(inst.float) and @floor(inst.float) == inst.float),
     };
 }
 
@@ -424,6 +433,46 @@ pub fn jsonEql(a: Value, b: Value) bool {
                 if (!jsonEql(e.value_ptr.*, other)) return false;
             }
             return true;
+        },
+    }
+}
+
+/// Writes a serialisation of `v` such that two values are `jsonEql` exactly
+/// when their serialisations are equal: numbers by their f64 value, object
+/// keys sorted.
+fn canonical(w: *std.Io.Writer, v: Value, arena: Allocator) (std.Io.Writer.Error || Allocator.Error)!void {
+    switch (v) {
+        .null => try w.writeAll("n"),
+        .bool => |b| try w.writeAll(if (b) "t" else "f"),
+        .string => |s| try w.print("{f}", .{std.json.fmt(s, .{})}),
+        .integer, .float, .number_string => {
+            // JSON numbers always parse (overflow gives inf).
+            var f = toF64(v) orelse return w.print("?{s}", .{v.number_string});
+            if (f == 0) f = 0; // -0 equals 0
+            try w.print("#{x}", .{@as(u64, @bitCast(f))});
+        },
+        .array => |a| {
+            try w.writeByte('[');
+            for (a.items) |item| {
+                try canonical(w, item, arena);
+                try w.writeByte(',');
+            }
+            try w.writeByte(']');
+        },
+        .object => |o| {
+            const keys = try arena.dupe([]const u8, o.keys());
+            std.mem.sort([]const u8, keys, {}, struct {
+                fn lt(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.lt);
+            try w.writeByte('{');
+            for (keys) |k| {
+                try w.print("{f}:", .{std.json.fmt(k, .{})});
+                try canonical(w, o.get(k).?, arena);
+                try w.writeByte(',');
+            }
+            try w.writeByte('}');
         },
     }
 }
@@ -539,10 +588,29 @@ test "schema keywords" {
     try expectErrors(s, "{\"a\":\"xy\",\"e\":1}", 1);
     try expectErrors(s, "{\"a\":\"xy\",\"e\":2}", 0);
     try expectErrors(s, "{\"a\":\"xy\",\"e\":\"s\"}", 1);
+    try expectErrors(s, "{\"a\":\"xy\",\"e\":1e400}", 1);
+    try expectErrors(s, "{\"a\":\"xy\",\"e\":2.0}", 0);
     try expectErrors(s, "{\"a\":\"xy\",\"f\":[\"y\",\"z\"]}", 0);
     try expectErrors(s, "{\"a\":\"xy\",\"f\":[\"y\"]}", 1);
     try expectErrors(s, "{\"a\":\"xy\",\"g\":null}", 2);
     try expectErrors(s, "{\"a\":\"xy\",\"g\":true}", 1);
+}
+
+test "uniqueItems is not quadratic" {
+    const gpa = std.testing.allocator;
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    try text.writer.writeAll("[");
+    const n = 100_000;
+    for (0..n) |i| try text.writer.print("{s}\"m{d}\"", .{ if (i == 0) "" else ",", i });
+    try text.writer.writeAll(",\"m7\"]");
+    try expectErrors("{\"uniqueItems\":true}", "[{\"p\":1,\"q\":[0]},{\"q\":[-0.0],\"p\":1.0}]", 1);
+    try expectErrors("{\"uniqueItems\":true}", "[{\"p\":1},{\"p\":\"1\"},[1],1,\"1\",null,false]", 0);
+    const io = std.testing.io;
+    const start = std.Io.Timestamp.now(io, .awake);
+    try expectErrors("{\"type\":\"array\",\"uniqueItems\":true}", text.written(), 1);
+    // Pairwise comparison took minutes at this size.
+    try std.testing.expect(start.durationTo(.now(io, .awake)).nanoseconds < 5 * std.time.ns_per_s);
 }
 
 test "schema load rejects unknown keywords and bad refs" {
