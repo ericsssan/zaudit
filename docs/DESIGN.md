@@ -959,7 +959,11 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
     same way by the PR check and the re-check: a review read from that PR's
     own `pulls/{n}/reviews`, by a reviewer who is in `CODEOWNERS` or has
     write permission on the repository, taking only the latest review per
-    reviewer, whose state is `APPROVED` and which is not dismissed. The gate
+    reviewer, whose state is `APPROVED` and which is not dismissed. "Latest
+    review per reviewer" is taken over reviews in state `APPROVED`,
+    `CHANGES_REQUESTED` or `DISMISSED` only; `COMMENTED` and `PENDING`
+    reviews are ignored, so a later comment does not hide an approval or a
+    change request. The gate
     counts maintainer approvals whose `commit_id` equals the current
     `head.sha`, from distinct reviewers.
 - **While the owner is the only maintainer, two approvals are impossible.**
@@ -993,7 +997,8 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
       `Administration: read` and nothing else, so the gate App below stays
       minimal. The monitor App's private key is a secret of its own
       environment that only the default branch may use, and only the
-      scheduled job uses it.
+      scheduled job uses it. Like the gate App's key, it is rotated, or
+      revoked in the App's settings, if it may have leaked.
     - It runs once a day. GitHub disables scheduled workflows in a public
       repository after 60 days without repository activity, and a disabled
       job cannot fail. GitHub e-mails the owner before disabling it; the
@@ -1018,12 +1023,18 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
     Branch protection on `main` requires that check, with the App selected
     as its only allowed source. A check run or commit status with the same
     name from any other actor does not count.
+  - Wherever this document says "the App's check run" (for the gate or the
+    re-check), it is found the same way: list `commits/{sha}/check-runs`,
+    keep only runs whose `app.id` is the gate App's `app_id` and whose name
+    is the check's name, and take the latest one. A run with the same name
+    from `GITHUB_TOKEN` (GitHub Actions) or another App never counts.
   - The App's private key is stored as a secret of an environment that only
     the default branch may use. Only jobs that run from `main` (the PR
     check, triggered with `pull_request_target` so it runs `main`'s copy,
     and the `workflow_run` re-check below) can read it. No PR code runs in
     those jobs. The scheduled branch-protection job does not use this key;
-    it uses the monitor App above.
+    it uses the monitor App above. If the key may have leaked, the owner
+    rotates it, or revokes it in the App's settings.
   - Other workflows may still be given `statuses: write`, and a
     same-repository PR branch can always add a workflow that asks for it.
     That cannot be prevented, and it does not matter: such a status does not
@@ -1083,18 +1094,23 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   - The re-check is split in two jobs. A first job (`find`) finds the PR
     numbers (above) and exposes them as a JSON list in the job output
     `prs`. Before applying any limit, it keeps a PR only if, read from that
-    PR's own `pulls/{n}/reviews` and check runs, it has a review of **any
-    state** (approved, changes requested, commented or dismissed) by a
-    maintainer (as defined above) whose `commit_id` equals the commit, or
-    the App's current check run on that commit is a success. This filter is
+    PR's own `pulls/{n}/reviews`, it has a review of **any state**
+    (approved, changes requested, commented or dismissed) by a maintainer
+    (as defined above) whose `commit_id` equals the commit. This filter is
     broader than the gate on purpose: when approvals are withdrawn
-    (dismissed, or replaced by changes requested), the PR must still be
-    re-checked so that the old success is replaced by a failure; dropping
-    it would leave the PR mergeable. Anyone can open many PRs whose head is
-    a public commit, but only maintainers can review them, and only the
-    App can post its check run, so an attacker cannot fill the list. It
-    fails closed if more than a matrix allows (256) remain, and then fails visibly, with the count and
-    commit in the job summary, so the owner sees it and re-runs by hand.
+    (dismissed, or replaced by changes requested), the dismissed or new
+    review still has that `commit_id`, so the PR is still re-checked and the
+    old success is replaced by a failure; dropping it would leave the PR
+    mergeable. Anyone can open many PRs whose head is a public commit, but
+    only maintainers can create reviews, so a PR passes the filter only if a
+    maintainer reviewed it at that commit, and an attacker cannot fill the
+    list. The filter does not look at check runs: a success is per commit,
+    not per PR, so it would keep every PR on a commit that already has one.
+    If more than a matrix allows (256) remain, `find` fails closed: the App
+    posts a failure check run on that commit, which, since the gate is per
+    commit, fails the check for every PR on that commit until a maintainer
+    handles it, and the job fails visibly, with the count and commit in the
+    job summary.
     The re-check job declares `needs: find`, is skipped with
     `if: needs.find.outputs.prs != '[]'` (zero PRs posts nothing instead of
     failing on an empty matrix), and runs once per PR with
@@ -1228,9 +1244,9 @@ Each one is tracked as a GitHub issue under the "Roadmap" issue.
   repository, a signed `index.json` with `generated` and `serial`, rollback
   refusal and the `--max-db-age` limit in the client, `db info`, `zaudit
   audit` with text and JSON output, strict hash parsing and decoding, URL
-  normalization with the test vectors above, and fictional fixture advisories and tests. M1 does not
-  walk transitive dependencies. It still prints "transitive dependencies not
-  checked" and exits 3 when the project has remote dependencies, unless
+  normalization with the test vectors above, and fictional fixture
+  advisories and tests. M1 does not walk transitive dependencies. It still
+  prints "transitive dependencies not checked" and exits 3 when the project has remote dependencies, unless
   `--allow-unresolved` or an explicit `--depth 1` is given.
 - **M2: transitive dependencies.** Graph walk through `zig-pkg/`, global-cache
   tarballs and the pre-0.16 cache. Zig 0.18 version selection, modeled but
