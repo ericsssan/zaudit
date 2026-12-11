@@ -1,0 +1,100 @@
+{
+  "schema_version": "1.9.3",
+  "id": "ZSA-2027-0001",
+  "modified": "2027-01-20T00:00:00Z",
+  "published": "2027-01-20T00:00:00Z",
+  "aliases": [],
+  "summary": "A second, different advisory that reuses ZSA-2027-0001",
+  "details": "`zhttp.Request.readChunked` trusts the chunk-size line and copies that many bytes into a fixed buffer. A server that sends a chunk size larger than the buffer can write past the end of a heap allocation. Code that only uses `Content-Length` bodies is not affected.\n\nThe bug was reported privately to the maintainers on 2026-11-02 and fixed in 0.3.2.",
+  "severity": [
+    {
+      "type": "CVSS_V3",
+      "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+    }
+  ],
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Zig",
+        "name": "example.com/acme/zhttp"
+      },
+      "ranges": [
+        {
+          "type": "SEMVER",
+          "events": [
+            {
+              "introduced": "0.2.0"
+            },
+            {
+              "fixed": "0.3.2"
+            }
+          ]
+        }
+      ],
+      "ecosystem_specific": {
+        "zig_name": "zhttp",
+        "fingerprint": "0xc37cdddd5a1f00d1",
+        "sources": [
+          "codeberg.org/acme/zhttp"
+        ],
+        "affected_hashes": [
+          "zhttp-0.3.1-0QAfWgDQAgBUE7HcIfnTvsTeKdcCFS51WxfYNWlTc7Zq"
+        ],
+        "fixed_hashes": [
+          "zhttp-0.3.2-0QAfWg7TAgAhI9Poe9yurkcSitEH4dHxG-cRExRoV3I_"
+        ],
+        "affected_commits": [],
+        "modules": [
+          "zhttp"
+        ],
+        "functions": [
+          "zhttp.Request.readChunked"
+        ]
+      }
+    },
+    {
+      "ranges": [
+        {
+          "type": "GIT",
+          "repo": "https://example.com/acme/zhttp",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "9b2d6c41f0e3a5b7c8d9e0f1a2b3c4d5e6f70812"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "references": [
+    {
+      "type": "ADVISORY",
+      "url": "https://example.com/acme/zhttp/security/advisories/1"
+    },
+    {
+      "type": "FIX",
+      "url": "https://example.com/acme/zhttp/commit/9b2d6c41f0e3a5b7c8d9e0f1a2b3c4d5e6f70812"
+    },
+    {
+      "type": "PACKAGE",
+      "url": "https://example.com/acme/zhttp"
+    }
+  ],
+  "credits": [
+    {
+      "name": "Example Reporter",
+      "type": "FINDER"
+    }
+  ],
+  "database_specific": {
+    "review": "accepted",
+    "disclosure": {
+      "reported_privately": "2026-11-02",
+      "maintainer_ack": "2026-11-04",
+      "public": "2027-01-20"
+    }
+  }
+}

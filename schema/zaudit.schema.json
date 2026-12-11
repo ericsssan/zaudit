@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ericsssan/zaudit/blob/main/schema/zaudit.schema.json",
+  "title": "zaudit advisory constraints",
+  "description": "Applied on top of osv-1.9.3+zig.schema.json. See docs/DESIGN.md, Advisory format.",
+  "type": "object",
+  "required": ["schema_version", "id", "published", "summary", "details", "affected", "references"],
+  "properties": {
+    "schema_version": { "const": "1.9.3" },
+    "id": { "type": "string", "pattern": "^ZSA-[0-9]{4}-[0-9]{4}$" },
+    "aliases": { "type": "array", "uniqueItems": true },
+    "affected": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "properties": {
+          "package": {
+            "type": "object",
+            "required": ["ecosystem", "name"],
+            "properties": {
+              "ecosystem": { "const": "Zig" },
+              "name": { "type": "string", "minLength": 1, "maxLength": 512 }
+            }
+          },
+          "ecosystem_specific": { "$ref": "#/$defs/ecosystemSpecific" }
+        },
+        "if": { "required": ["package"] },
+        "then": { "required": ["ecosystem_specific"] },
+        "else": { "not": { "required": ["ecosystem_specific"] } }
+      }
+    },
+    "database_specific": {
+      "type": "object",
+      "properties": {
+        "informational": { "enum": ["unmaintained", "unsound", "notice"] },
+        "zig_versions": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "review": { "type": "string" },
+        "disclosure": { "type": "object" }
+      }
+    }
+  },
+  "$defs": {
+    "hash": {
+      "type": "string",
+      "maxLength": 110,
+      "pattern": "^(1220[0-9a-f]{64}|[A-Za-z0-9_]{1,32}-[0-9A-Za-z.+-]{1,32}-[A-Za-z0-9_-]{44})$"
+    },
+    "commit": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "repository": { "type": "string", "minLength": 1, "maxLength": 512 },
+    "ecosystemSpecific": {
+      "type": "object",
+      "required": ["zig_name", "fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "zig_name": { "type": "string", "pattern": "^[A-Za-z0-9_]{1,32}$" },
+        "fingerprint": { "type": "string", "pattern": "^0x[0-9a-f]{16}$" },
+        "sources": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/repository" } },
+        "affected_hashes": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/hash" } },
+        "fixed_hashes": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/hash" } },
+        "affected_commits": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/commit" } },
+        "modules": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+        "functions": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } }
+      }
+    }
+  }
+}
