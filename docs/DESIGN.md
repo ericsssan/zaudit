@@ -361,7 +361,8 @@ unknown.
 
 ## Advisory format
 
-Advisories are **OSV 1.9 JSON**, stored as-is. We do not invent a format and
+Advisories use the **OSV 1.9 JSON** layout, stored as-is (see below for why
+they do not yet pass upstream OSV validation). We do not invent a format and
 then convert it, so the files we review are the files we publish. Zig-specific
 data lives in the fields OSV reserves for that: `ecosystem_specific` and
 `database_specific`.
@@ -370,7 +371,6 @@ data lives in the fields OSV reserves for that: `ecosystem_specific` and
   `ZSA-0000-0000`, and a maintainer assigns the number at merge (as RustSec
   does).
 - `affected[].package.ecosystem`: `Zig`.
-
 - `affected[].package.name`: the normalized repository, `host/owner/repo`.
 - `affected[].ranges`: `SEMVER` over the declared `version`. A `GIT` range is
   added as a separate `affected` entry with no `package` field, as the OSV spec
