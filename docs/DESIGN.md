@@ -453,8 +453,8 @@ silently hide vulnerabilities, so these rules ship in M1, not later:
 - **Freshness.** Age is always measured from the signed `generated` time,
   never from the file's mtime or the download time. A fresh CI runner has no
   stored serial, so there the age limit is the only protection against a
-  replayed old index. The client refreshes when its copy is older than 24 hours. If
-  a refresh fails (network, signature, rollback), it uses the cached index and
+  replayed old index. The client refreshes when its copy is older than 24
+  hours. If a refresh fails (network, signature, rollback), it uses the cached index and
   prints a warning that says how old it is. When the cached index is older
   than `--max-db-age` (default **7 days**), the audit **exits 2** instead of
   reporting results. A stale database is an error, not a clean result. With
