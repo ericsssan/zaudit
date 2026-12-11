@@ -919,46 +919,89 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   current head commit**. Branch protection dismisses stale approvals when new
   commits are pushed. The gate is the **check's pass or fail status**, which
   is a required status check. A label is only a hint for humans.
+- **While the owner is the only maintainer, two approvals are impossible.**
+  Until a second maintainer joins, a weakening PR is not merged, unless the
+  repository has an explicit, written admin-bypass policy: the owner may
+  bypass the check only for a weakening change, must say so in the PR, and
+  the bypass is recorded in the merge commit message. There is no silent
+  path.
 - **The gate cannot be forged by name.** A required status check that only
-  names a context could be satisfied by any workflow that can post statuses,
+  names a context could be satisfied by anything that can post statuses,
   such as a same-repository PR branch's workflow with `statuses: write` or a
-  fork's job with the same name. So the primary mechanism is a **ruleset
-  required workflow**: the ruleset pins the workflow file's path and the ref
-  it runs from (`main`). GitHub runs that file, not the PR's copy, and the
-  PR cannot edit it. If required workflows are not available, the fallback is
-  a dedicated GitHub App that posts the status, with the required check bound
-  to that App as its only allowed source. No other workflow in the repository
-  is given `statuses: write`.
+  fork's job with the same name. Ruleset required workflows would avoid
+  this, but they are only available to organizations and enterprises, and
+  this repository is owned by a user account. They also run only on
+  `opened`, `synchronize` and `reopened`, so a status posted after an
+  approval would never satisfy them. So the **only** mechanism is an
+  App-bound status:
+  - A GitHub App owned by the owner's user account, installed only on this
+    repository, with `checks: write` (or `statuses: write`), `contents: read`
+    and `pull_requests: read`, and nothing else.
+  - Branch protection on `main` requires the check, with the App selected as
+    the check's only allowed source. A status with the same name from any
+    other actor does not count.
+  - The App's private key is stored as a secret of an environment that only
+    the default branch may use. Only jobs that run from `main` (the
+    PR check, triggered with `pull_request_target` so it runs `main`'s copy, and the `workflow_run` re-check below) can
+    read it. No PR code runs in those jobs.
+  - Other workflows may still be given `statuses: write`, and a
+    same-repository PR branch can always add a workflow that asks for it.
+    That cannot be prevented, and it does not matter: such a status does not
+    come from the App, so it does not satisfy the required check.
+- **What merges is what was checked.** Branch protection requires branches
+  to be up to date with `main` before merging, so the validated head is
+  rebased or merged on the current `main` and checked again before it can
+  merge. The check also compares against the current `main` (below), so a
+  change already on `main` cannot hide a weakening one.
 - **The check never runs code or workflow definitions from the PR.** It runs
   the validator from `main`. It reads the PR only through the API, as data:
   - It takes `head.sha` from the triggering event. It lists the changed files
     with `compare/{base}...{head.sha}`, and fetches each file's contents at
     that exact commit, never at a branch name.
-  - It fails closed if the listing is incomplete. GitHub caps
-    `pulls/{n}/files` at 3000 files, and the compare API has limits of its
-    own. If `changed_files` from `pulls/{n}` is larger than the number of
-    files listed, the check fails and asks for a smaller PR.
+  - It fails closed if the listing is incomplete. The compare listing is the
+    authoritative one, because it is pinned to the exact commits.
+    `changed_files` from `pulls/{n}` is checked against it: if the counts
+    differ, the check fails. `pulls/{n}/files` is capped at 3000 files and is
+    used only as a cross-check. The compare API's own file limit is not yet
+    verified (it is believed to be 300 files per page, with paging); until it
+    is, any listing that might be truncated fails the check and asks for a
+    smaller PR.
   - Before it posts the status, it re-reads `pulls/{n}` and checks that
     `head.sha` still equals the commit it validated. If not, it posts nothing,
     and the run for the new head decides.
-  - It never puts `github.event.pull_request.*` values or PR file names into a
-    shell command or a `${{ }}` expression inside `run:`. They are passed as
-    environment variables, or read inside the validator process.
+  - It never puts `github.event.pull_request.*` or `github.event.workflow_run.*`
+    values, or PR file names, into a shell command or a `${{ }}` expression
+    inside `run:`. They are passed as environment variables, or read inside
+    the validator process.
   - Parsed JSON has limits: at most 1 MiB per file and at most 64 levels of
     nesting. Anything larger fails the check.
   - It does not use `actions/cache`, does not use artifacts from other runs,
     and has no access to the release environment or the signing keys. Its
-    token can read contents and pull requests, and nothing else (the App, in
-    the fallback, posts the status).
+    `GITHUB_TOKEN` can read contents and pull requests, and nothing else. The
+    App, through its own short-lived installation token, posts the status.
 - **Re-checking after a review.** A `pull_request_review` workflow runs from
   the PR's merge ref (`refs/pull/N/merge`), so the PR controls its contents,
   and from forks it gets only a read-only token. It is therefore used only as
   a trigger. It does nothing, and the PR may change it freely. A
-  `workflow_run` workflow on the default branch reacts to it. That workflow
-  reads the PR's reviews and files through the API (the same rules as
-  above), never artifacts or outputs from the triggering run, and posts the
-  status. Where `workflow_run` is not available, a maintainer re-runs the
-  required workflow by hand after approving.
+  `workflow_run` re-check job on the default branch reacts to it:
+  - It trusts nothing in the event payload except the triggering run's id.
+    It does not use `workflow_run.pull_requests` (it is empty for runs from
+    forks) or `workflow_run.head_branch` (the PR's author chooses it). It
+    finds the PR number through the API, by listing the pull requests for
+    the run's head commit (`commits/{sha}/pulls`), then reads `pulls/{n}`
+    and takes the current `head.sha` from there.
+  - It counts only approvals whose `commit_id` equals that current
+    `head.sha`, from distinct maintainers. Older approvals do not count,
+    even if GitHub has not dismissed them yet.
+  - It uses a concurrency group per PR (`recheck-pr-<number>`, with the
+    number read from the API and passed in an environment variable) and
+    re-reads `head.sha` before posting, so an older pass cannot overwrite a
+    newer fail.
+  - It reads the PR's files through the API under the same rules as above,
+    never artifacts or outputs from the triggering run, and posts the status
+    through the App.
+  - Where `workflow_run` is not available, a maintainer re-runs the check by
+    hand after approving.
 - The published index is built and signed only by CI from `main` (see
   [Index integrity](#index-integrity-m1)). A merged PR is the only way to
   change it.
@@ -1057,7 +1100,7 @@ Each one is tracked as a GitHub issue under the "Roadmap" issue.
 - **M1: advisory format, validator, audit of direct dependencies.** Vendored
   OSV schema with `Zig` and `ZSA` added, zaudit schema, `zaudit advisory
   validate` (including id uniqueness and the allow-list coverage check), the
-  ruleset required workflow that runs it (or the GitHub App fallback) and the
+  user-owned GitHub App whose status is the required check, the
   `workflow_run` re-check after reviews, the offline standby key and one-way
   revocation, the ossf/osv-schema proposal to register `Zig` and
   `ZSA`, CODEOWNERS and branch protection, CI for this repository, a signed
