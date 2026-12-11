@@ -1,0 +1,8 @@
+.{
+    .name = .zaudit,
+    .version = "0.0.0",
+    .fingerprint = 0x4f418760211baed3,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "schema", "LICENSE", "README.md" },
+}

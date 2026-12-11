@@ -2,8 +2,9 @@
 
 Security advisories and a dependency audit for Zig packages (`build.zig.zon`).
 
-> **Status: pre-alpha, design stage.** There is no code and there are no
-> advisories yet. This repository holds the design ([docs/DESIGN.md](docs/DESIGN.md))
+> **Status: pre-alpha.** There are no advisories yet. The advisory format
+> ([schema/](schema/)) and `zaudit advisory validate` exist; `zaudit audit` does
+> not yet. This repository holds the design ([docs/DESIGN.md](docs/DESIGN.md))
 > and the [roadmap](https://github.com/ericsssan/zaudit/issues?q=is%3Aissue+Roadmap).
 
 ## Goal
@@ -30,6 +31,16 @@ export so OSV.dev and other scanners can ingest the database.
 zaudit                     # audit the project in the current directory
 zaudit --format sarif      # for code scanning
 zaudit advisory validate advisories/**/*.json
+```
+
+## Building
+
+zaudit needs Zig 0.17.1.
+
+```sh
+zig build                  # builds zig-out/bin/zaudit
+zig build test             # unit tests
+zig-out/bin/zaudit advisory validate testdata/advisories/valid
 ```
 
 ## Disclosure
