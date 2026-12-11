@@ -955,6 +955,17 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   current head commit**. Branch protection dismisses stale approvals when new
   commits are pushed. The gate is the **check's pass or fail status**, which
   is a required status check. A label is only a hint for humans.
+  - A **maintainer approval** of a PR is defined once, here, and used the
+    same way by the PR check and the re-check: a review read from that PR's
+    own `pulls/{n}/reviews`, by a reviewer who is in `CODEOWNERS` or has
+    write permission on the repository, taking only the latest review per
+    reviewer, whose state is `APPROVED` and which is not dismissed. "Latest
+    review per reviewer" is taken over reviews in state `APPROVED`,
+    `CHANGES_REQUESTED` or `DISMISSED` only; `COMMENTED` and `PENDING`
+    reviews are ignored, so a later comment does not hide an approval or a
+    change request. The gate
+    counts maintainer approvals whose `commit_id` equals the current
+    `head.sha`, from distinct reviewers.
 - **While the owner is the only maintainer, two approvals are impossible.**
   Until a second maintainer joins, a weakening PR is not merged, unless the
   repository has an explicit, written admin-bypass policy: the owner may
@@ -978,6 +989,24 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   - Either way, a scheduled job reads the branch-protection (or ruleset)
     settings and fails, which alerts the owner, when enforcement is off, so
     a bypass window cannot stay open unnoticed.
+    - Its credential is not `GITHUB_TOKEN`, which cannot read
+      branch-protection or ruleset settings (that needs the
+      `Administration: read` permission). It uses the installation token of
+      a **second, separate GitHub App** (the monitor App), owned by the
+      owner's user account, installed only on this repository, with
+      `Administration: read` and nothing else, so the gate App below stays
+      minimal. The monitor App's private key is a secret of its own
+      environment that only the default branch may use, and only the
+      scheduled job uses it. Like the gate App's key, it is rotated, or
+      revoked in the App's settings, if it may have leaked.
+    - It runs once a day. GitHub disables scheduled workflows in a public
+      repository after 60 days without repository activity, and a disabled
+      job cannot fail. GitHub e-mails the owner before disabling it; the
+      owner re-enables it then, and confirms it is enabled before any
+      bypass.
+    - It detects a window left open, not a short one: a bypass opened and
+      closed between two runs is not seen. Short windows are covered by the
+      rules above and by GitHub's log of the bypass or settings change.
 - **The gate cannot be forged by name.** A required status check that only
   names a context could be satisfied by anything that can post statuses,
   such as a same-repository PR branch's workflow with `statuses: write` or a
@@ -994,11 +1023,18 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
     Branch protection on `main` requires that check, with the App selected
     as its only allowed source. A check run or commit status with the same
     name from any other actor does not count.
+  - Wherever this document says "the App's check run" (for the gate or the
+    re-check), it is found the same way: list `commits/{sha}/check-runs`,
+    keep only runs whose `app.id` is the gate App's `app_id` and whose name
+    is the check's name, and take the latest one. A run with the same name
+    from `GITHUB_TOKEN` (GitHub Actions) or another App never counts.
   - The App's private key is stored as a secret of an environment that only
     the default branch may use. Only jobs that run from `main` (the PR
     check, triggered with `pull_request_target` so it runs `main`'s copy,
     and the `workflow_run` re-check below) can read it. No PR code runs in
-    those jobs.
+    those jobs. The scheduled branch-protection job does not use this key;
+    it uses the monitor App above. If the key may have leaked, the owner
+    rotates it, or revokes it in the App's settings.
   - Other workflows may still be given `statuses: write`, and a
     same-repository PR branch can always add a workflow that asks for it.
     That cannot be prevented, and it does not matter: such a status does not
@@ -1050,12 +1086,31 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
     hand. Whether `commits/{sha}/pulls` lists PRs for a commit that exists
     only in a fork is **not verified**; until it is, a fork PR may need that
     manual re-run.
-  - It counts only approvals whose `commit_id` equals that current
-    `head.sha`, from distinct maintainers. Older approvals do not count,
-    even if GitHub has not dismissed them yet.
+  - It applies the gate with **maintainer approvals** as defined above,
+    counting only those whose `commit_id` equals that current `head.sha`,
+    from distinct maintainers: the latest non-dismissed `APPROVED` review
+    per maintainer. Older approvals do not count, even if GitHub has not
+    dismissed them yet.
   - The re-check is split in two jobs. A first job (`find`) finds the PR
     numbers (above) and exposes them as a JSON list in the job output
-    `prs`. It fails closed if it finds more PRs than a matrix allows (256).
+    `prs`. Before applying any limit, it keeps a PR only if, read from that
+    PR's own `pulls/{n}/reviews`, it has a review of **any state**
+    (approved, changes requested, commented or dismissed) by a maintainer
+    (as defined above) whose `commit_id` equals the commit. This filter is
+    broader than the gate on purpose: when approvals are withdrawn
+    (dismissed, or replaced by changes requested), the dismissed or new
+    review still has that `commit_id`, so the PR is still re-checked and the
+    old success is replaced by a failure; dropping it would leave the PR
+    mergeable. Anyone can open many PRs whose head is a public commit, but
+    only maintainers can create reviews, so a PR passes the filter only if a
+    maintainer reviewed it at that commit, and an attacker cannot fill the
+    list. The filter does not look at check runs: a success is per commit,
+    not per PR, so it would keep every PR on a commit that already has one.
+    If more than a matrix allows (256) remain, `find` fails closed: the App
+    posts a failure check run on that commit, which, since the gate is per
+    commit, fails the check for every PR on that commit until a maintainer
+    handles it, and the job fails visibly, with the count and commit in the
+    job summary.
     The re-check job declares `needs: find`, is skipped with
     `if: needs.find.outputs.prs != '[]'` (zero PRs posts nothing instead of
     failing on an empty matrix), and runs once per PR with
@@ -1069,6 +1124,12 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
     `cancel-in-progress: false`, so they never
     post at the same time. Each also re-reads `head.sha` and the approvals
     just before posting, so an older pass cannot overwrite a newer fail.
+  - GitHub keeps at most one pending run per concurrency group: a newer
+    pending run replaces an older pending one. So not every event produces
+    its own post. A dropped pending run is harmless, because each run
+    re-reads the PR's head, approvals and files when it starts, and the
+    run that is kept sees state at least as new as the dropped one would
+    have.
   - It reads the PR's files through the API under the same rules as above,
     never artifacts or outputs from the triggering run, and posts the check
     run through the App.
@@ -1179,14 +1240,15 @@ Each one is tracked as a GitHub issue under the "Roadmap" issue.
   lists PRs for a commit that exists only in a fork, whether a user-owned
   repository's ruleset can name the owner as a pull-request-only bypass
   actor, the scheduled branch-protection check, the ossf/osv-schema proposal
-  to register `Zig` and `ZSA`, CODEOWNERS and branch protection, CI for this repository, a signed
-  `index.json` with `generated` and `serial`, rollback refusal and the
-  `--max-db-age` limit in the client, `db info`, `zaudit audit` with text and
-  JSON output, strict hash parsing and decoding, URL normalization with the
-  test vectors above, and fictional fixture advisories and tests. M1 does not
-  walk transitive dependencies. It still prints "transitive dependencies not
-  checked" and exits 3 when the project has remote dependencies, unless
-  `--allow-unresolved` or an explicit `--depth 1` is given.
+  to register `Zig` and `ZSA`, CODEOWNERS and branch protection, CI for this
+  repository, a signed `index.json` with `generated` and `serial`, rollback
+  refusal and the `--max-db-age` limit in the client, `db info`, `zaudit
+  audit` with text and JSON output, strict hash parsing and decoding, URL
+  normalization with the test vectors above, and fictional fixture
+  advisories and tests. M1 does not walk transitive dependencies. It still
+  prints "transitive dependencies not checked" and exits 3 when the project
+  has remote dependencies, unless `--allow-unresolved` or an explicit
+  `--depth 1` is given.
 - **M2: transitive dependencies.** Graph walk through `zig-pkg/`, global-cache
   tarballs and the pre-0.16 cache. Zig 0.18 version selection, modeled but
   never used to drop pins ("replaced by version selection, may not be
