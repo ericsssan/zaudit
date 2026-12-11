@@ -942,8 +942,8 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
     other actor does not count.
   - The App's private key is stored as a secret of an environment that only
     the default branch may use. Only jobs that run from `main` (the
-    PR check, triggered with `pull_request_target` so it runs `main`'s copy, and the `workflow_run` re-check below) can
-    read it. No PR code runs in those jobs.
+    PR check, triggered with `pull_request_target` so it runs `main`'s
+    copy, and the `workflow_run` re-check below) can read it. No PR code runs in those jobs.
   - Other workflows may still be given `statuses: write`, and a
     same-repository PR branch can always add a workflow that asks for it.
     That cannot be prevented, and it does not matter: such a status does not
