@@ -93,7 +93,7 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
     for (files.items) |path| {
         const bytes = cwd.readFileAlloc(io, path, arena, .limited(advisory.max_file_size + 1)) catch |e| switch (e) {
             error.StreamTooLong => {
-                try out.print("{s}: error[json]: file is larger than {d} bytes\n", .{ path, advisory.max_file_size });
+                try out.print("{f}: error[json]: file is larger than {d} bytes\n", .{ Escaped{ .s = path }, advisory.max_file_size });
                 invalid += 1;
                 continue;
             },
@@ -105,13 +105,36 @@ fn validateCommand(gpa: Allocator, io: Io, paths: []const [:0]const u8, out: *Io
         var findings: std.ArrayList(advisory.Finding) = .empty;
         try v.checkAdvisory(arena, path, bytes, &findings);
         if (findings.items.len > 0) invalid += 1;
-        for (findings.items) |f| try out.print("{s}: error[{s}]: {s}\n", .{ path, f.check.label(), f.message });
+        for (findings.items) |f| try out.print("{f}: error[{s}]: {f}\n", .{ Escaped{ .s = path }, f.check.label(), Escaped{ .s = f.message } });
     }
 
     try out.print("{d} advisor{s} checked, {d} invalid\n", .{
         files.items.len, if (files.items.len == 1) "y" else "ies", invalid,
     });
     return if (invalid == 0) 0 else 1;
+}
+
+/// Prints a string with control characters and non-ASCII bytes as `\xNN`.
+/// Messages quote advisory contents and file names, which are untrusted: a
+/// raw newline could forge a line (or a CI workflow command such as
+/// `::error::`), and escape sequences could rewrite the terminal.
+const Escaped = struct {
+    s: []const u8,
+
+    pub fn format(self: Escaped, w: *Io.Writer) Io.Writer.Error!void {
+        for (self.s) |c| {
+            if (c < 0x20 or c >= 0x7f or c == '\\') {
+                try w.print("\\x{x:0>2}", .{c});
+            } else try w.writeByte(c);
+        }
+    }
+};
+
+test Escaped {
+    var buf: [64]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try w.print("{f}", .{Escaped{ .s = "a\n::error::x\x1b[2J\xc2\x9b\\" }});
+    try std.testing.expectEqualStrings("a\\x0a::error::x\\x1b[2J\\xc2\\x9b\\x5c", w.buffered());
 }
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
