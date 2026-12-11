@@ -446,16 +446,30 @@ silently hide vulnerabilities, so these rules ship in M1, not later:
   alongside it. It does not replace the embedded key.
 - **Monotonic.** The signed index includes `generated` (an RFC 3339 UTC time)
   and `serial` (an integer that grows by one on each publish). The client stores
-  the last accepted `serial` and `generated`. It **refuses** any index with a
-  lower serial or an earlier time than the one it has, and reports a rollback
-  error. The same serial with different content is also refused.
-- **Freshness.** The client refreshes when its copy is older than 24 hours. If
+  the last accepted `serial` and `generated` **per signing key id**. It
+  **refuses** any index with a lower serial or an earlier time than the one it
+  has for that key, and reports a rollback error. The same serial with
+  different content is also refused.
+- **Freshness.** Age is always measured from the signed `generated` time,
+  never from the file's mtime or the download time. A fresh CI runner has no
+  stored serial, so there the age limit is the only protection against a
+  replayed old index. The client refreshes when its copy is older than 24 hours. If
   a refresh fails (network, signature, rollback), it uses the cached index and
   prints a warning that says how old it is. When the cached index is older
   than `--max-db-age` (default **7 days**), the audit **exits 2** instead of
   reporting results. A stale database is an error, not a clean result. With
   `--offline` the same age limit applies, and the user has to pass a larger
   `--max-db-age` on purpose to go past it.
+- **Key compromise and recovery.** If the signing key leaks, an attacker
+  could publish an index with a huge serial, and clients would then refuse
+  every honest index signed with that key. Recovery:
+  1. CI switches to the standby key, which is already embedded in released
+     binaries. Serial state is stored per key id, so the standby key's
+     indexes start from their own state and are accepted.
+  2. The next zaudit release drops the compromised key and refuses any index
+     signed by it, even one with a higher serial. It embeds a new standby key.
+  3. The incident is announced in a published advisory in this repository and
+     in the release notes, together with the compromised key id.
 - **`--db <path>`** is for development and air-gapped use. If the path is a
   signed `index.json`, it is verified like a download. If it is a checkout of
   this repository, zaudit builds the index locally, unsigned, and every report
@@ -631,11 +645,17 @@ checked". The job fails with exit 3 unless `fail-on: none` is set.
 source (`lib/compiler/Maker.zig`), `--fetch` puts the build runner in an early
 exit mode. It downloads, unpacks and hashes every package, and then exits
 before it generates `@dependencies` or compiles `build.zig`. No `build.zig`
-from the project or from any dependency is compiled or run. That still
-matters: the job holds a `security-events: write` token, and fetching means
-downloading attacker-chosen archives. So the action runs the fetch step in its
-own step with no token in the environment. It runs zaudit and the upload in
-separate steps.
+from the project or from any dependency is compiled or run. Fetching still
+means unpacking archives an attacker may control, and the job holds a
+`security-events: write` token. So the fetch runs in its own step. That step
+explicitly clears the secrets it could otherwise inherit (`env: GITHUB_TOKEN: ""`,
+`ACTIONS_RUNTIME_TOKEN: ""`, `ACTIONS_ID_TOKEN_REQUEST_TOKEN: ""`,
+`ACTIONS_ID_TOKEN_REQUEST_URL: ""`). The docs warn that anything the caller
+puts in job-level `env` still reaches that step, and that this is the
+caller's risk. zaudit and the SARIF upload run in separate steps.
+
+The Action never passes `--depth` or `--allow-unresolved` to zaudit. Exit 3
+for unchecked dependencies therefore always applies in CI.
 
 ```yaml
 on:
@@ -721,7 +741,12 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   - an advisory file deleted or moved.
 
   A PR with that label needs **two** maintainer approvals, and the required
-  check stays red until it has them.
+  check stays red until it has them. The check runs on `pull_request`, never
+  on `pull_request_target` with a checkout of the head. It runs the
+  validator **from `main`** (checked out from the base branch) and reads the
+  PR's advisory files only as data, so a PR cannot weaken the check by editing
+  the validator. The check also re-runs on `pull_request_review` events, so a
+  new approval can turn it green without a new push.
 - The published index is built and signed only by CI from `main` (see
   [Index integrity](#index-integrity-m1)). A merged PR is the only way to
   change it.
@@ -831,6 +856,6 @@ Each one is tracked as a GitHub issue under the "Roadmap" issue.
   the `ZSA` prefix to ossf/osv-schema, then publish an OSV-compatible feed
   (all.zip plus per-ID JSON, like RustSec's) for OSV.dev to import. The
   feed is signed with the M1 key, and Sigstore signing is optional. Ask
-  GitHub to add a Zig ecosystem to the Advisory Database. Only GitHub can do that. Until it does, the advisories can reach GitHub
-  users only through the zaudit Action's SARIF results, not through
-  Dependabot.
+  GitHub to add a Zig ecosystem to the Advisory Database. Only GitHub can
+  do that. Until it does, the advisories can reach GitHub users only through
+  the zaudit Action's SARIF results, not through Dependabot.
