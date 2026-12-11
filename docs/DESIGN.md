@@ -1246,8 +1246,9 @@ Each one is tracked as a GitHub issue under the "Roadmap" issue.
   audit` with text and JSON output, strict hash parsing and decoding, URL
   normalization with the test vectors above, and fictional fixture
   advisories and tests. M1 does not walk transitive dependencies. It still
-  prints "transitive dependencies not checked" and exits 3 when the project has remote dependencies, unless
-  `--allow-unresolved` or an explicit `--depth 1` is given.
+  prints "transitive dependencies not checked" and exits 3 when the project
+  has remote dependencies, unless `--allow-unresolved` or an explicit
+  `--depth 1` is given.
 - **M2: transitive dependencies.** Graph walk through `zig-pkg/`, global-cache
   tarballs and the pre-0.16 cache. Zig 0.18 version selection, modeled but
   never used to drop pins ("replaced by version selection, may not be
