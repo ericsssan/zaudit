@@ -576,13 +576,33 @@ silently hide vulnerabilities, so these rules ship in M1, not later:
      the list cannot be fetched or verified, zaudit fails closed (exit 2).**
      The list carries its own `serial` and `generated`, with the same
      rollback and future-time checks. With `--offline`, zaudit uses the last
-     verified list it has stored. Because the list is signed offline and
-     rarely, it has no short expiry: a network attacker who also holds the
-     leaked key could replay an older, pre-revocation list to a fresh runner.
-     HTTPS to the separate host is the only protection against that, which is
-     why the advisory also tells users to upgrade. So old clients recover without
-     an upgrade, and a leaked online key cannot lock out the standby: an
-     index signed by an online key can never revoke or certify anything.
+     verified list it has stored.
+
+     **Failing closed makes the second host a lever.** An outage or takedown
+     of that host fails every run that has no stored list, which is every
+     fresh CI run. That is accepted: running without the revocation check
+     would let a revoked key's indexes through, which is worse than a failed
+     run. What users do then: restore a stored list (for example from their
+     CI cache) and run with `--offline`, which uses the last verified list and
+     index they have; or run with `--db` on a signed `index.json` or a
+     checkout they trust. zaudit does not fall back to an unchecked index on
+     its own, and the error message names both options.
+
+     Because the list is signed offline and rarely, it has no short expiry: a
+     network attacker who also holds the leaked key could replay an older,
+     pre-revocation list to a fresh runner. Two things stop that. **Each
+     release embeds a minimum revocation-list serial**: the serial of the
+     newest list at release time. A list with a lower serial is refused, even
+     on a fresh runner with no stored state, so no list older than the binary
+     is ever accepted. For a list newer than the binary but older than the
+     latest, HTTPS to the separate host is the only protection, which is why
+     the advisory also tells users to upgrade.
+
+     Clients that already fetch the revocation list (M1 and later) recover
+     without an upgrade. A client older than that does not check
+     revocations at all and must upgrade. Either way, a leaked online key
+     cannot lock out the standby: an index signed by an online key can never
+     revoke or certify anything.
   3. The next zaudit release embeds the new online key, drops the compromised
      one, and keeps the standby key. If the standby key is also compromised,
      none of this helps: every client must upgrade to a release with a new
@@ -925,6 +945,15 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   bypass the check only for a weakening change, must say so in the PR, and
   the bypass is recorded in the merge commit message. There is no silent
   path.
+- **Admins are not exempt by default.** Branch protection on `main` has
+  "Do not allow bypassing the above settings" turned on (the setting that
+  applies the rules to administrators too). With it on, the owner cannot
+  merge a PR whose required check has not passed, so a bypass cannot happen
+  silently. A bypass under the written policy means turning that setting off
+  for that one merge and back on right after. It is a deliberate change to
+  the repository's settings, and the PR and merge commit message say so.
+  Without that setting, an admin could merge any PR without the check, and
+  nothing would record it.
 - **The gate cannot be forged by name.** A required status check that only
   names a context could be satisfied by anything that can post statuses,
   such as a same-repository PR branch's workflow with `statuses: write` or a
@@ -935,11 +964,12 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   approval would never satisfy them. So the **only** mechanism is an
   App-bound status:
   - A GitHub App owned by the owner's user account, installed only on this
-    repository, with `checks: write` (or `statuses: write`), `contents: read`
+    repository, with `checks: write`, `contents: read`
     and `pull_requests: read`, and nothing else.
-  - Branch protection on `main` requires the check, with the App selected as
-    the check's only allowed source. A status with the same name from any
-    other actor does not count.
+  - The App posts a **check run** (Checks API), not a commit status.
+    Branch protection on `main` requires that check, with the App selected
+    as its only allowed source. A check run or commit status with the same
+    name from any other actor does not count.
   - The App's private key is stored as a secret of an environment that only
     the default branch may use. Only jobs that run from `main` (the
     PR check, triggered with `pull_request_target` so it runs `main`'s
@@ -963,10 +993,10 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
     `changed_files` from `pulls/{n}` is checked against it: if the counts
     differ, the check fails. `pulls/{n}/files` is capped at 3000 files and is
     used only as a cross-check. The compare API's own file limit is not yet
-    verified (it is believed to be 300 files per page, with paging); until it
-    is, any listing that might be truncated fails the check and asks for a
+    verified (it is believed to be 300 files per page, with paging), and
+    verifying it is an M1 task; until it is, any listing that might be truncated fails the check and asks for a
     smaller PR.
-  - Before it posts the status, it re-reads `pulls/{n}` and checks that
+  - Before it posts the check run, it re-reads `pulls/{n}` and checks that
     `head.sha` still equals the commit it validated. If not, it posts nothing,
     and the run for the new head decides.
   - It never puts `github.event.pull_request.*` or `github.event.workflow_run.*`
@@ -978,7 +1008,7 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   - It does not use `actions/cache`, does not use artifacts from other runs,
     and has no access to the release environment or the signing keys. Its
     `GITHUB_TOKEN` can read contents and pull requests, and nothing else. The
-    App, through its own short-lived installation token, posts the status.
+    App, through its own short-lived installation token, posts the check run.
 - **Re-checking after a review.** A `pull_request_review` workflow runs from
   the PR's merge ref (`refs/pull/N/merge`), so the PR controls its contents,
   and from forks it gets only a read-only token. It is therefore used only as
@@ -987,18 +1017,28 @@ vulnerable version to pass would rather narrow an advisory than delete it. So:
   - It trusts nothing in the event payload except the triggering run's id.
     It does not use `workflow_run.pull_requests` (it is empty for runs from
     forks) or `workflow_run.head_branch` (the PR's author chooses it). It
-    finds the PR number through the API, by listing the pull requests for
-    the run's head commit (`commits/{sha}/pulls`), then reads `pulls/{n}`
-    and takes the current `head.sha` from there.
+    finds PRs through the API by listing the pull requests for the run's
+    head commit (`commits/{sha}/pulls`). That can return zero, one or
+    several PRs. It re-checks every **open** PR in that list whose current
+    `head.sha` (read from `pulls/{n}`) equals the commit, each on its own.
+    If there is none, it posts nothing; a maintainer re-runs the check by
+    hand. Whether `commits/{sha}/pulls` lists PRs for a commit that exists
+    only in a fork is **not verified**; until it is, a fork PR may need that
+    manual re-run.
   - It counts only approvals whose `commit_id` equals that current
     `head.sha`, from distinct maintainers. Older approvals do not count,
     even if GitHub has not dismissed them yet.
-  - It uses a concurrency group per PR (`recheck-pr-<number>`, with the
-    number read from the API and passed in an environment variable) and
-    re-reads `head.sha` before posting, so an older pass cannot overwrite a
-    newer fail.
+  - The re-check is split in two jobs. A first job finds the PR numbers
+    (above) and exposes them as a job output. The re-check job declares
+    `needs:` on it and runs once per PR (a matrix over that output), with a
+    concurrency group per PR: `recheck-pr-${{ needs.<job>.outputs.<n> }}`.
+    A `concurrency` key can read `needs` outputs but not a step's
+    environment variables, which is why the number comes from an earlier
+    job. The number is an integer read from the API, never from the event
+    payload. The job re-reads `head.sha` before posting, so an older pass
+    cannot overwrite a newer fail.
   - It reads the PR's files through the API under the same rules as above,
-    never artifacts or outputs from the triggering run, and posts the status
+    never artifacts or outputs from the triggering run, and posts the check run
     through the App.
   - Where `workflow_run` is not available, a maintainer re-runs the check by
     hand after approving.
@@ -1102,7 +1142,8 @@ Each one is tracked as a GitHub issue under the "Roadmap" issue.
   validate` (including id uniqueness and the allow-list coverage check), the
   user-owned GitHub App whose status is the required check, the
   `workflow_run` re-check after reviews, the offline standby key and one-way
-  revocation, the ossf/osv-schema proposal to register `Zig` and
+  revocation with a minimum revocation-list serial embedded in the binary,
+  verifying the compare API's file limit, the ossf/osv-schema proposal to register `Zig` and
   `ZSA`, CODEOWNERS and branch protection, CI for this repository, a signed
   `index.json` with `generated` and `serial`, rollback refusal and the
   `--max-db-age` limit in the client, `db info`, `zaudit audit` with text and
