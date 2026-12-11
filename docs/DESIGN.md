@@ -114,7 +114,12 @@ zaudit relies on the following facts, read from the Zig 0.17.1 and
 - `fingerprint` is a `u64`. The low 32 bits are a random **id** chosen when the
   package is created. The high 32 bits are the CRC32 of `name`. A fork is
   expected to regenerate it, so the fingerprint identifies a lineage, not a
-  location. Since 0.16, `zig build` refuses dependencies without a fingerprint.
+  location. In the 0.17.1 and 0.18-dev source, a `build.zig.zon` without a
+  valid `fingerprint` is an error. The 0.16 change that added `zig-pkg/`
+  ([#31121](https://codeberg.org/ziglang/zig/issues/31121)) says the same, but
+  I did not check the 0.16 source. A dependency with **no** `build.zig.zon` at
+  all is still allowed. Zig gives it the hash name `N`, version `V`, and no
+  fingerprint, so only exact-hash or URL matching works for it.
 
 ### The package hash
 
@@ -145,6 +150,30 @@ The legacy multihash is still found in old manifests (Zig 0.11 to 0.13). Zig
 0.17 no longer accepts it. zaudit parses it, but can only match it by exact hash
 or by URL.
 
+#### Strict hash parsing
+
+Hashes come from untrusted manifests and later become file names (in
+`zig-pkg/<hash>/` and `p/<hash>.tar.gz`). zaudit validates every hash before
+it uses it in a path or a lookup, and rejects anything that does not match:
+
+- **Legacy:** exactly `1220` followed by 64 lowercase hex digits.
+- **Current:** total length at most `Hash.max_len` (32 + 1 + 32 + 1 + 44 =
+  110). Split it like this:
+  - `hashplus` = the **last 44 characters**, each in `[A-Za-z0-9_-]`, decoding
+    to exactly 33 bytes. The character before it must be `-`.
+  - `name` = everything **before the first `-`**: 1 to 32 characters of
+    `[A-Za-z0-9_]`.
+  - `version` = everything between, 1 to 32 characters of SemVer characters
+    `[0-9A-Za-z.+-]`. The version may itself contain dashes. Zig's own test
+    vector is `pulseaudio-16.1.1-9-mk_62MZkNwBaFwiZ7ZVrYRIf_3dTqqJR5PbMRCJzSuLw`:
+    name `pulseaudio`, version `16.1.1-9`.
+- No `/`, `\`, `..`, NUL, or other bytes anywhere. Anything else is reported
+  as an **invalid hash**, never used as a path, and never silently skipped.
+- If `version` does not parse as SemVer 2.0 (Zig's `std.SemanticVersion`
+  would reject it, and it appears in the `N`/`V` and `P`/`P` placeholder
+  hashes), that dependency gets only exact-hash and URL matching. It is never
+  compared against SEMVER ranges.
+
 ### Where fetched packages live
 
 | Zig | location |
@@ -168,12 +197,9 @@ assigns. zaudit identifies an **affected package** by three things, all
 recorded in the advisory:
 
 1. **Repository** (the OSV `package.name`): the canonical source location,
-   normalized to `host/owner/repo` with no scheme, no `.git`, no ref, lowercase
-   host. Example: `github.com/acme/zhttp`. Known archive URL shapes are mapped
-   back to the repository: GitHub `/archive/…`, Codeberg/Forgejo
-   `/archive/…`, GitLab `/-/archive/…`, SourceHut `/archive/…`, and
-   `git+https://…#ref`. Mirrors and renamed repositories are listed as extra
-   `sources`.
+   normalized to `host/owner/repo` by the rules in
+   [URL normalization](#url-normalization). Example: `github.com/acme/zhttp`.
+   Mirrors and renamed repositories are listed as extra `sources`.
 2. **Project id**: the Zig `name` plus fingerprint. This survives URL changes
    and mirrors, and it is readable from any dependency hash.
 3. **Versions**: SemVer ranges over the declared `version`, plus, where known,
@@ -192,12 +218,83 @@ reports how strong it is:
 Hashes listed with `fixed_hashes` are never reported, even if a range would
 match. That covers backported fixes that kept the old version string.
 
+**Project matches can be spoofed, in both directions.** The name, version and
+fingerprint are whatever the package's author wrote. A malicious or careless
+package can copy another project's name and fingerprint, which causes a false
+positive. It can also change its fingerprint or version string, which causes a
+false negative. Only an `exact` match says anything about the content. So
+every finding shows its confidence, in every output format, and the docs say
+plainly that "no findings" is not a guarantee.
+
 Why not use the hash alone? Every new release, and every change to `paths`,
 gives a new hash, so a hash-only database could not cover versions it had never
 seen. Why not the URL alone? URLs differ for the same code (tag tarball, commit
 tarball, git URL, mirror), and a URL can serve different content over time. The
 project id plus version covers the common case. Exact hashes make the record
 precise. The repository gives humans and OSV a stable name.
+
+### URL normalization
+
+`normalize(url)` returns either a repository `host/path` or **repository
+unknown**. It never guesses. The function is shared: the audit applies it to
+dependency URLs, and the validator applies it to `package.name` and every entry
+of `sources`. The validator requires each of those to be a fixed point:
+`normalize("https://" + name) == name`.
+
+1. Parse it as an RFC 3986 URI. Accepted schemes: `https`, `http`,
+   `git+https`, `git+http`, `git+ssh`, `ssh`. Anything else, including
+   scp-style `git@host:o/r` and `file:`, gives repository unknown.
+2. Drop the scheme, userinfo (`git@`, `user:pass@`), query and fragment (`#ref`).
+3. Port: drop it if it is the scheme default (443, 80, 22). Any other port
+   gives repository unknown.
+4. Host: lowercase it, and strip one leading `www.`. Map `codeload.github.com`
+   and `api.github.com` to `github.com`.
+5. Path: split it on `/` and percent-decode each segment once. A segment that is
+   empty in the middle, `.` or `..`, or that decodes to something containing
+   `/`, `\`, NUL or a control character gives repository unknown. Strip a
+   trailing `/` and a trailing `.git` from the repository segment.
+6. Host rules. Owner and repository are lowercased on hosts where they are
+   case-insensitive: `github.com`, `gitlab.com`, `codeberg.org`.
+
+| host | accepted path shapes → repository |
+|------|-----------------------------------|
+| `github.com` | `/o/r`, `/o/r/archive/<ref>.{tar.gz,zip}`, `/o/r/archive/refs/{tags,heads}/<ref>.{tar.gz,zip}`, `/o/r/releases/download/<tag>/<asset>`, `/o/r/tarball/<ref>` → `github.com/o/r` |
+| `codeload.github.com` | `/o/r/{tar.gz,zip,legacy.tar.gz}/<ref>` → `github.com/o/r` |
+| `api.github.com` | `/repos/o/r/{tarball,zipball}[/<ref>]` → `github.com/o/r` |
+| `gitlab.com` | `/g[/sub…]/r`, `/g[/sub…]/r/-/archive/<ref>/<file>` → `gitlab.com/g[/sub…]/r` (the path stops at `/-/`) |
+| `codeberg.org` | `/o/r`, `/o/r/archive/<ref>.{tar.gz,zip}`, `/o/r/releases/download/<tag>/<asset>` → `codeberg.org/o/r` |
+| `git.sr.ht` | `/~u/r`, `/~u/r/archive/<ref>.tar.gz` → `git.sr.ht/~u/r` (case kept) |
+| any other host, `git+…` or `ssh` scheme | the whole path is the repository → `host/path` (case kept) |
+| any other host, archive URL | repository unknown |
+
+Test vectors (the M1 unit tests start from this list):
+
+| input | output |
+|-------|--------|
+| `https://github.com/Acme/ZHttp/archive/refs/tags/v0.3.1.tar.gz` | `github.com/acme/zhttp` |
+| `https://www.github.com/acme/zhttp/` | `github.com/acme/zhttp` |
+| `git+https://github.com/acme/zhttp.git#9b2d6c41f0e3a5b7` | `github.com/acme/zhttp` |
+| `git+ssh://git@github.com/acme/zhttp.git` | `github.com/acme/zhttp` |
+| `ssh://git@github.com:22/acme/zhttp` | `github.com/acme/zhttp` |
+| `https://user:tok@github.com/acme/zhttp/archive/main.tar.gz?x=1` | `github.com/acme/zhttp` |
+| `https://codeload.github.com/acme/zhttp/tar.gz/refs/tags/v0.3.1` | `github.com/acme/zhttp` |
+| `https://api.github.com/repos/acme/zhttp/tarball/v0.3.1` | `github.com/acme/zhttp` |
+| `https://github.com/acme/zhttp/releases/download/v0.3.1/zhttp.tar.gz` | `github.com/acme/zhttp` |
+| `https://gitlab.com/Grp/Sub/zhttp/-/archive/v1/zhttp-v1.tar.gz` | `gitlab.com/grp/sub/zhttp` |
+| `https://codeberg.org/Acme/zhttp/archive/v0.3.1.tar.gz` | `codeberg.org/acme/zhttp` |
+| `https://git.sr.ht/~Acme/zhttp/archive/v0.3.1.tar.gz` | `git.sr.ht/~Acme/zhttp` |
+| `https://github.com/acme/%7A%68ttp` | `github.com/acme/zhttp` |
+| `https://github.com/acme/zhttp%2F..%2Fother` | repository unknown (decoded `/`) |
+| `https://github.com/acme/../evil/zhttp` | repository unknown (dot segment) |
+| `https://github.com:8443/acme/zhttp` | repository unknown (port) |
+| `https://example.com/downloads/zhttp-0.3.1.tar.gz` | repository unknown (unknown archive shape) |
+| `git+https://example.com/Acme/zhttp.git#v1` | `example.com/Acme/zhttp` |
+| `git@github.com:acme/zhttp.git` | repository unknown (not a URL) |
+| `file:///home/me/zhttp` | repository unknown |
+
+A dependency with repository unknown can still match by `exact` hash or by
+`project`. It cannot match by `url`, and its report says the repository is
+unknown.
 
 ## Advisory format
 
@@ -330,27 +427,57 @@ docs/                                # this file, CONTRIBUTING, policy
 - One file per advisory, under the normalized repository of its first affected
   package. Advisories covering several packages are rare, but are allowed.
 - On every merge to `main`, CI builds a single `index.json`: every advisory
-  plus lookup tables keyed by project id, repository, and exact hash. It
-  publishes the index as a release asset and on GitHub Pages, together with a
-  SHA-256 checksum. M5 adds a minisign or Sigstore signature.
-- `zaudit` downloads the index into `$XDG_CACHE_HOME/zaudit/` (or the
-  platform equivalent) and refreshes it when it is older than 24 hours.
-  `--db <path>` points at a local checkout or index, for offline use and
-  for testing. `--offline` never touches the network.
+  plus lookup tables keyed by project id, repository, and exact hash. **Only
+  CI, building from `main`, produces the published index.** Nobody uploads one
+  by hand, and pull requests never publish.
 - The tool and the data are released separately. A new advisory needs no new
   binary.
+
+### Index integrity (M1)
+
+The database download must fail safe. A stale, replayed or forged index would
+silently hide vulnerabilities, so these rules ship in M1, not later:
+
+- **Signed.** CI signs `index.json` with minisign (Ed25519). The private key
+  is held only in the repository's protected release environment. The public
+  key is compiled into the `zaudit` binary, plus one standby key for rotation.
+  zaudit verifies the signature before it parses anything, and rejects an
+  unsigned or badly signed index. Sigstore keyless signing can be added later
+  alongside it. It does not replace the embedded key.
+- **Monotonic.** The signed index includes `generated` (an RFC 3339 UTC time)
+  and `serial` (an integer that grows by one on each publish). The client stores
+  the last accepted `serial` and `generated`. It **refuses** any index with a
+  lower serial or an earlier time than the one it has, and reports a rollback
+  error. The same serial with different content is also refused.
+- **Freshness.** The client refreshes when its copy is older than 24 hours. If
+  a refresh fails (network, signature, rollback), it uses the cached index and
+  prints a warning that says how old it is. When the cached index is older
+  than `--max-db-age` (default **7 days**), the audit **exits 2** instead of
+  reporting results. A stale database is an error, not a clean result. With
+  `--offline` the same age limit applies, and the user has to pass a larger
+  `--max-db-age` on purpose to go past it.
+- **`--db <path>`** is for development and air-gapped use. If the path is a
+  signed `index.json`, it is verified like a download. If it is a checkout of
+  this repository, zaudit builds the index locally, unsigned, and every report
+  says "unsigned local database".
+- `zaudit db info` prints the index path, `generated` time, `serial`, age,
+  signing key id, and the number of advisories. Every audit report (text, JSON,
+  SARIF) includes the `generated` time and `serial` it used.
 
 ## Audit algorithm
 
 Input: a project directory (default `.`). Output: a list of findings, plus the
 dependencies that could not be resolved.
 
-1. **Load the database.** Read the cached index (refresh it unless
-   `--offline`). Fail closed: if there is no database, exit with an error, not
-   "no findings".
+1. **Load the database.** Load and verify the index as described in
+   [Index integrity](#index-integrity-m1). Fail closed: no database, a bad
+   signature with no usable cache, a rollback, or a cache older than
+   `--max-db-age` all exit 2. None of them produce "no findings".
 2. **Parse the root manifest.** Parse `build.zig.zon` as ZON data with a ZON
    parser. Never compile or run `build.zig`. Record each dependency's name, url
-   or path, hash, lazy flag, and the source span (for SARIF).
+   or path, hash, lazy flag, and the source span (for SARIF). Validate every
+   hash with the [strict hash parsing](#strict-hash-parsing) rules before
+   using it in any path or lookup.
 3. **Build the graph** (M1 stops at depth 1, M2 goes further). Work queue keyed
    by package hash, so each package is visited once:
    - Remote dependency: locate its tree, in this order:
@@ -358,15 +485,27 @@ dependencies that could not be resolved.
      2. `$GLOBAL_CACHE/p/<hash>.tar.gz`, reading only the member
         `<hash>/build.zig.zon` without extracting
      3. `$GLOBAL_CACHE/p/<hash>/` (Zig ≤ 0.15)
-     4. if `--fetch`: run `zig fetch <url>` (it downloads and verifies the hash,
-        and runs no package code), then retry 2
+     4. if `--fetch`: run `zig fetch <url>`, then retry 2. `zig fetch` downloads
+        and unpacks, and runs no package code. zaudit's own rules:
+        - it spawns the process with an argv array, never through a shell;
+        - it passes the URL only if it starts with `https://`, `http://`,
+          `git+https://` or `git+http://`, so it can never begin with `-` and
+          be read as an option;
+        - it compares the hash `zig fetch` prints with the manifest's hash. On
+          a mismatch, the dependency is reported as **hash mismatch**, which is
+          an error, and the tree is not used.
      5. otherwise mark it **unresolved**. Its own match is still computed from
         the hash, but its children are unknown.
 
      Then parse that package's `build.zig.zon` and enqueue its dependencies.
    - Path dependency: resolve it relative to the declaring package, then parse
-     and enqueue. A path dependency is part of the project, so it is never
-     matched against advisories by itself, but its dependencies are.
+     and enqueue. Path nodes are keyed by their **canonical real path**
+     (symlinks resolved), so a cycle or two spellings of one directory are
+     visited once. A path dependency declared **inside a remote package** must
+     resolve inside that package's root. If it does not (`..`, an absolute
+     path, a symlink out), it is rejected and reported, as Zig itself does. A
+     path dependency is part of the project, so it is never matched against
+     advisories by itself, but its dependencies are.
    - Lazy dependency: included and matched like any other. If its tree is not
      present (not yet fetched), it is reported as unresolved, labeled lazy.
 4. **Match.** For each remote node, decode the hash (name, version, fingerprint
@@ -378,9 +517,18 @@ dependencies that could not be resolved.
    the dependency path from the root (`myapp → web → zhttp`), the manifest
    location that pins it, and the fixed version or versions. Apply ignores from
    the config. Sort by severity, then ID.
-6. **Exit code.** 0: no unignored vulnerabilities. 1: vulnerabilities found. 2:
-   usage, parse or database error. With `--strict`, unresolved dependencies and
-   informational advisories also give 1.
+6. **Exit code.**
+   - 0: no unignored vulnerabilities, and every non-lazy dependency was
+     resolved.
+   - 1: vulnerabilities found.
+   - 2: usage, parse or database error (including a stale database), an
+     invalid hash, or a hash mismatch.
+   - 3: no vulnerabilities, but **N non-lazy dependencies were not checked**
+     because their trees were missing. zaudit never exits 0 in that case, so a
+     CI job cannot pass after checking only direct dependencies. Unfetched lazy
+     dependencies are listed as a warning. `--strict` turns them, and
+     informational advisories, into exit 3 and exit 1 as well.
+     `--allow-unresolved` turns exit 3 back into 0, for local use only.
 
 zaudit trusts the hash in the manifest. It does not re-hash package trees by
 default, because Zig already verifies the hash when fetching. `--verify`
@@ -393,16 +541,19 @@ M2.
 ```
 zaudit [audit] [DIR]           audit DIR (default .)
     --format text|json|sarif   output format (default text)
+    --output FILE              write the report to FILE
     --fetch                    run `zig fetch` for dependencies missing from caches
     --pkg-dir PATH             where to look for fetched packages (default DIR/zig-pkg)
-    --db PATH                  use a local database checkout or index.json
+    --db PATH                  use a local signed index.json or a database checkout
     --offline                  never use the network
+    --max-db-age DURATION      refuse a database older than this (default 7d)
     --depth N                  limit graph depth (1 = direct dependencies only)
     --ignore ID                ignore an advisory (repeatable)
-    --strict                   unresolved deps and informational advisories fail too
+    --strict                   unfetched lazy deps and informational advisories fail too
+    --allow-unresolved         exit 0 instead of 3 when dependencies were not checked
     --git                      allow cloning repositories to evaluate GIT ranges
-zaudit db update               refresh the cached database
-zaudit db info                 path, age, number of advisories, checksum
+zaudit db update               refresh and verify the cached database
+zaudit db info                 path, generated time, serial, age, key id, number of advisories
 zaudit advisory validate FILE...   check advisories against the schema and policy
 zaudit advisory new            scaffold an advisory from a URL or hash
 zaudit tree [DIR]              print the resolved dependency graph with hashes
@@ -412,6 +563,7 @@ Example output:
 
 ```
 $ zaudit
+Database: generated 2027-01-21T04:10:00Z, serial 412 (signed, 6 h old)
 Scanned 14 packages (3 direct, 11 transitive, 1 unresolved lazy)
 
 error[ZSA-2027-0001]: Heap buffer overflow in zhttp chunked transfer decoding
@@ -449,20 +601,41 @@ reads every manifest format from 0.11 onwards.
 
 ## GitHub Action
 
-`action.yml` lives in this repository (`uses: ericsssan/zaudit@v1`). It is a
+`action.yml` lives in this repository (`uses: ericsssan/zaudit@<sha>`). It is a
 composite action that:
 
 1. downloads the release binary for the runner, pinned by version and verified
    against the published SHA-256 checksum,
-2. optionally runs `zig build --fetch` first (`fetch: true`; this needs Zig on
-   the runner, for example from `mlugg/setup-zig`), so transitive and lazy
-   dependencies resolve,
+2. by default (`fetch: true`) runs `zig build --fetch` first, so transitive and
+   lazy dependencies resolve. This needs Zig on the runner, for example from
+   `mlugg/setup-zig`. On 0.17 the action passes `--fetch=all`, because a plain
+   `--fetch` there skips lazy dependencies. On 0.18-dev, `--fetch` already
+   means all.
 3. runs `zaudit audit --format sarif --output zaudit.sarif`,
 4. uploads the result with `github/codeql-action/upload-sarif` so findings
    show in the Security tab and as PR annotations, located at the
    `build.zig.zon` line that pins the dependency (for transitive dependencies,
    at the direct dependency that pulls them in),
-5. fails the job when there are findings, unless `fail-on: none`.
+5. fails the job on findings (`fail-on: vulnerability`, the default), and also
+   whenever zaudit exits 2 (stale or invalid database, hash mismatch) or 3
+   (dependencies not checked). Only `fail-on: none` lets those pass, and
+   even then the SARIF results stay.
+
+**The Action never passes silently after checking only direct dependencies.**
+With `fetch: false`, or when fetching fails for some packages, zaudit adds a
+SARIF result (rule `zaudit/unresolved`, level `error`) for each dependency it
+could not check, plus a summary annotation that reads "N dependencies not
+checked". The job fails with exit 3 unless `fail-on: none` is set.
+
+**What `zig build --fetch` runs.** In the Zig 0.17.1 and 0.18.0-dev.1708
+source (`lib/compiler/Maker.zig`), `--fetch` puts the build runner in an early
+exit mode. It downloads, unpacks and hashes every package, and then exits
+before it generates `@dependencies` or compiles `build.zig`. No `build.zig`
+from the project or from any dependency is compiled or run. That still
+matters: the job holds a `security-events: write` token, and fetching means
+downloading attacker-chosen archives. So the action runs the fetch step in its
+own step with no token in the environment. It runs zaudit and the upload in
+separate steps.
 
 ```yaml
 on:
@@ -476,17 +649,25 @@ jobs:
   zaudit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: ericsssan/zaudit@v1
+      # Pin every action to a full commit SHA. The tag is a comment for humans.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch: false
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: ericsssan/zaudit@<commit-sha> # v1.x.y, once released
+        with:
+          fetch: true              # default
           fail-on: vulnerability   # vulnerability | any | none
 ```
+
+Inside `action.yml`, the action pins its own dependencies the same way (for
+example `github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6`).
 
 SARIF mapping: each advisory becomes a `rule` (id `ZSA-…`, help text from
 `details`, `security-severity` from CVSS). Each finding is a `result` whose
 `partialFingerprints` combine advisory ID and package hash, so code scanning
-deduplicates it across runs.
+deduplicates it across runs. Each result's properties include the match
+confidence and the database `serial`.
 
 ## Contributing and reviewing advisories
 
@@ -508,6 +689,10 @@ section). Private reports go through the repository's
    - SemVer syntax, and that ranges are ordered,
    - that referenced URLs are well-formed, and that the commits in a `GIT`
      range exist (a network check, run in CI only),
+   - that `package.name` and every `sources` entry are fixed points of
+     [URL normalization](#url-normalization), with no `.` or `..` components,
+   - that every `fixed_hashes` entry is backed by at least one reference of
+     type `FIX`,
    - that the file path matches the package,
    - that the PR template's disclosure checklist is filled in.
 4. A maintainer reviews it: is it a real vulnerability (not just a bug)? Is
@@ -518,6 +703,28 @@ section). Private reports go through the repository's
 5. Corrections are ordinary PRs that update `modified`. An advisory that turns
    out to be invalid gets `withdrawn` set. It is never deleted, so its ID stays
    valid.
+
+**Edits that weaken coverage get extra review.** An attacker who wants a
+vulnerable version to pass would rather narrow an advisory than delete it. So:
+
+- `advisories/`, `schema/`, the validator, and the CI workflows that build and
+  sign the index are covered by `CODEOWNERS`. `main` is protected: changes
+  only through PRs, code-owner review required, no force pushes, and status
+  checks must pass.
+- The validator compares each PR with `main` and labels it
+  `weakens-coverage` if any change removes or narrows what an advisory matches:
+  - `fixed_hashes` added,
+  - `withdrawn` set,
+  - a range narrowed (later `introduced`, earlier `fixed` or `last_affected`),
+  - entries removed from `affected_hashes`, `affected_commits` or `versions`,
+  - `fingerprint`, `zig_name`, `package.name` or `sources` changed,
+  - an advisory file deleted or moved.
+
+  A PR with that label needs **two** maintainer approvals, and the required
+  check stays red until it has them.
+- The published index is built and signed only by CI from `main` (see
+  [Index integrity](#index-integrity-m1)). A merged PR is the only way to
+  change it.
 
 **Notifying the package maintainer:** before merging, the package maintainer is
 told about the advisory and given a chance to correct ranges, unless they
@@ -569,7 +776,8 @@ someone else's package is named.
   covers that case, but exact-hash matching does not.
 - **Transitive resolution needs the packages locally.** zaudit reads cached or
   fetched trees. Without `zig build --fetch` or `zaudit --fetch`, it can only
-  see direct dependencies and the lazy ones that were already fetched.
+  see direct dependencies and the lazy ones that were already fetched. It says
+  so, and exits 3 rather than 0.
 - **`build.zig` can do anything.** zaudit only sees dependencies declared in
   manifests. A `build.zig` that downloads code itself, uses system libraries
   (`linkSystemLibrary`), or vendors sources is invisible to it. A Zig package
@@ -598,21 +806,31 @@ someone else's package is named.
 Each one is tracked as a GitHub issue under the "Roadmap" issue.
 
 - **M1: advisory format, validator, audit of direct dependencies.** zaudit-OSV
-  schema, `zaudit advisory validate`, CI for this repository, `index.json`
-  build, `zaudit audit --depth 1` with text and JSON output, hash decoding, URL
-  normalization, fictional fixture advisories and tests.
+  schema, `zaudit advisory validate` (including the coverage-weakening
+  check), CODEOWNERS and branch protection, CI for this repository, a signed
+  `index.json` with `generated` and `serial`, rollback refusal and the
+  `--max-db-age` limit in the client, `db info`, `zaudit audit` with text and
+  JSON output, strict hash parsing and decoding, URL normalization with the
+  test vectors above, and fictional fixture advisories and tests. M1 does not
+  walk transitive dependencies. It still prints "transitive dependencies not
+  checked" and exits 3 when the project has remote dependencies, unless
+  `--allow-unresolved` or an explicit `--depth 1` is given.
 - **M2: transitive dependencies.** Graph walk through `zig-pkg/`, global-cache
-  tarballs and the pre-0.16 cache, `--fetch`, unresolved and lazy reporting,
-  dependency paths in output, `zaudit tree`, `--verify`.
-- **M3: GitHub Action + SARIF.** `--format sarif`, `action.yml`, release
-  binaries with checksums, scheduled-run documentation.
+  tarballs and the pre-0.16 cache. `--fetch` with argv-only spawning, a URL
+  scheme allow-list, and a hash check. Path dependencies keyed by real path,
+  with the package-root containment check. Unresolved and lazy reporting, exit
+  code 3, dependency paths in output, `zaudit tree`, `--verify`.
+- **M3: GitHub Action + SARIF.** `--format sarif` (including
+  `zaudit/unresolved` results), `action.yml` with `fetch: true` by default and
+  all actions pinned by commit SHA, release binaries with checksums, and
+  scheduled-run documentation.
 - **M4: seed advisories with zbc scans.** Pick popular packages, run zbc,
   triage by hand, report privately, publish after the policy's timeline. In
   public, only aggregate numbers until each advisory is published.
 - **M5: OSV export so others can ingest.** Propose the `Zig` ecosystem and
   the `ZSA` prefix to ossf/osv-schema, then publish an OSV-compatible feed
-  (all.zip plus per-ID JSON, like RustSec's) for OSV.dev to import, and
-  sign the index. Ask GitHub to add a Zig ecosystem to the Advisory Database.
-  Only GitHub can do that. Until it does, the advisories can reach GitHub
+  (all.zip plus per-ID JSON, like RustSec's) for OSV.dev to import. The
+  feed is signed with the M1 key, and Sigstore signing is optional. Ask
+  GitHub to add a Zig ecosystem to the Advisory Database. Only GitHub can do that. Until it does, the advisories can reach GitHub
   users only through the zaudit Action's SARIF results, not through
   Dependabot.
